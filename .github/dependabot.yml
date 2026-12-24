@@ -21,6 +21,8 @@ updates:
         patterns:
           - "io.gitlab.arturbosch.detekt*"
           - "com.diffplug.spotless*"
+    cooldown:
+      default-days: 7
 
   # GitHub Actions
   - package-ecosystem: "github-actions"
@@ -31,3 +33,5 @@ updates:
     labels:
       - "dependencies"
       - "github-actions"
+    cooldown:
+      default-days: 7
