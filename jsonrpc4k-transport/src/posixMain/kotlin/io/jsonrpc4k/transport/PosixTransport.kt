@@ -104,9 +104,11 @@ private val NO_DATA = ByteArray(0)
  *
  * [close] works from a cancelled coroutine and never waits on the peer. For a socket it shuts each direction down
  * separately, which signals EOF to the peer at once, and then closes the descriptor under the read and write locks,
- * so a concurrent read or write never reaches a descriptor number that the process has reused. EOF does not release
- * the socket; [close] does. Stdio descriptors are never made non-blocking or closed. macOS `poll()` does not support
- * devices, so a terminal stdin falls back to a blocking `read()` that only new input or EOF ends.
+ * so a concurrent read or write never reaches a descriptor number that the process has reused. EOF sets
+ * [isConnected] to `false` without releasing the socket or blocking [send], which continues writing to the open
+ * output descriptor until [close] is called or the write fails. Stdio descriptors are never made non-blocking or
+ * closed. macOS `poll()` does not support devices, so a terminal stdin falls back to a blocking `read()` that only
+ * new input or EOF ends.
  *
  * @property ownsSocket true when [readFd] and [writeFd] are one socket that [close] shuts down and closes; false
  * for stdio, whose descriptors [close] leaves open.
@@ -180,7 +182,7 @@ internal class PosixFileDescriptorTransport(
     }
 
     override suspend fun send(data: ByteArray) {
-        if (!isConnected) throw TransportException("Transport is closed")
+        if (closing.value != 0) throw TransportException("Transport is closed")
         withContext(Dispatchers.IO) {
             writeLock.withLock {
                 data.usePinned { pinned ->

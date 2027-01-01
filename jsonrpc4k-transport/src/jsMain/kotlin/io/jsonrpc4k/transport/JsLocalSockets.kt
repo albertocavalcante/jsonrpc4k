@@ -6,9 +6,13 @@ import kotlin.coroutines.suspendCoroutine
 
 private const val ECONNREFUSED = "ECONNREFUSED"
 
-internal fun pathOptions(path: String): dynamic {
+internal fun pathOptions(
+    path: String,
+    allowHalfOpen: Boolean = false,
+): dynamic {
     val options: dynamic = js("({})")
     options.path = path
+    if (allowHalfOpen) options.allowHalfOpen = true
     return options
 }
 
@@ -29,7 +33,7 @@ private fun requireNamedPipes() {
 }
 
 private suspend fun connectPath(path: String): Transport =
-    connectNodeSocket(path) { onConnect -> Net.raw().createConnection(pathOptions(path), onConnect) }
+    connectNodeSocket(path) { onConnect -> Net.raw().createConnection(pathOptions(path, allowHalfOpen = true), onConnect) }
 
 internal actual suspend fun connectTcp(
     host: String,

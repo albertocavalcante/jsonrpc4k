@@ -318,7 +318,8 @@ internal class PosixProcessTransport private constructor(
         throw failure
     }
 
-    override suspend fun send(data: ByteArray): Unit =
+    override suspend fun send(data: ByteArray) {
+        if (closing.value != 0) failTransport("Transport is closed")
         withContext(Dispatchers.IO) {
             writeLock.withLock {
                 data.usePinned { pinned ->
@@ -330,6 +331,7 @@ internal class PosixProcessTransport private constructor(
                 }
             }
         }
+    }
 
     /** Writes at most [length] bytes, waiting a poll slice when the pipe is full; returns the bytes written. */
     private fun writeSome(
