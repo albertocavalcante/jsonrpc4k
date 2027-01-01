@@ -59,6 +59,25 @@ public class JsonRpcCodec(
      * keeps each invalid element as a `null` entry.
      */
     public fun decodePayload(jsonString: String): Payload {
+        if (!allowsComments && firstNonWhitespaceChar(jsonString) == '{') {
+            return try {
+                Payload.Single(json.decodeFromString(Message.serializer(), jsonString))
+            } catch (_: IllegalArgumentException) {
+                classifyInvalidObject(jsonString)
+            }
+        }
+        return decodePayloadViaElement(jsonString)
+    }
+
+    private fun classifyInvalidObject(jsonString: String): Payload =
+        try {
+            json.parseToJsonElement(jsonString)
+            Payload.Invalid.INVALID_REQUEST
+        } catch (_: SerializationException) {
+            Payload.Invalid.PARSE_ERROR
+        }
+
+    private fun decodePayloadViaElement(jsonString: String): Payload {
         val element =
             try {
                 json.parseToJsonElement(jsonString)
@@ -82,8 +101,7 @@ public class JsonRpcCodec(
 
     private fun frame(content: String): ByteArray {
         val contentBytes = content.escapeLoneJsonSurrogates(allowComments = allowsComments).encodeToByteArray()
-        val header = "Content-Length: ${contentBytes.size}\r\n\r\n"
-        return header.encodeToByteArray() + contentBytes
+        return frameWireBytes(contentBytes)
     }
 
     /**
@@ -153,11 +171,15 @@ public class JsonRpcMessageDecoder(
     }
 
     private var byteBuffer = ByteArray(0)
-    private var byteBufferSize = 0
+    private var readOffset = 0
+    private var writeOffset = 0
     private var expectedContentLength: Int? = null
     private var headersParsed = false
     private var headerSearchOffset = 0
     private var failure: Exception? = null
+
+    private val availableBytes: Int get() = writeOffset - readOffset
+    internal val bufferCapacity: Int get() = byteBuffer.size
 
     /**
      * Feed data into the decoder.
@@ -215,17 +237,17 @@ public class JsonRpcMessageDecoder(
     ): Int {
         val remainingCapacity =
             if (headersParsed) {
-                checkNotNull(expectedContentLength) - byteBufferSize
+                checkNotNull(expectedContentLength) - availableBytes
             } else {
-                JsonRpcCodec.MAX_HEADER_LENGTH - byteBufferSize
+                JsonRpcCodec.MAX_HEADER_LENGTH - availableBytes
             }
         if (remainingCapacity <= 0) {
             throw JsonRpcProtocolException("Header exceeds ${JsonRpcCodec.MAX_HEADER_LENGTH} bytes")
         }
         val count = minOf(data.size - offset, remainingCapacity)
-        ensureCapacity(byteBufferSize + count)
-        data.copyInto(byteBuffer, byteBufferSize, offset, offset + count)
-        byteBufferSize += count
+        ensureRoom(count)
+        data.copyInto(byteBuffer, writeOffset, offset, offset + count)
+        writeOffset += count
         return count
     }
 
@@ -235,31 +257,52 @@ public class JsonRpcMessageDecoder(
      */
     public fun reset() {
         byteBuffer = ByteArray(0)
-        byteBufferSize = 0
+        readOffset = 0
+        writeOffset = 0
         expectedContentLength = null
         headersParsed = false
         headerSearchOffset = 0
         failure = null
     }
 
-    private fun ensureCapacity(minCapacity: Int) {
-        if (minCapacity <= byteBuffer.size) return
+    private fun ensureRoom(additionalBytes: Int) {
+        if (byteBuffer.size - writeOffset >= additionalBytes) return
+        val unread = availableBytes
+        val needed = unread + additionalBytes
+        if (needed <= byteBuffer.size) {
+            if (unread > 0) {
+                byteBuffer.copyInto(byteBuffer, 0, readOffset, writeOffset)
+            }
+            readOffset = 0
+            writeOffset = unread
+            return
+        }
         val newCapacity =
-            maxOf(minCapacity, byteBuffer.size * 2, DEFAULT_BUFFER_CAPACITY)
+            maxOf(needed, byteBuffer.size * 2, DEFAULT_BUFFER_CAPACITY)
                 .coerceAtMost(JsonRpcCodec.MAX_CONTENT_LENGTH)
         val newBuffer = ByteArray(newCapacity)
-        byteBuffer.copyInto(newBuffer, 0, 0, byteBufferSize)
+        if (unread > 0) {
+            byteBuffer.copyInto(newBuffer, 0, readOffset, writeOffset)
+        }
         byteBuffer = newBuffer
+        readOffset = 0
+        writeOffset = unread
     }
 
     private companion object {
         private const val DEFAULT_BUFFER_CAPACITY = 1024
-        private val headerDelimiterBytes = JsonRpcCodec.HEADER_DELIMITER.encodeToByteArray()
+        private const val BUFFER_SHRINK_THRESHOLD = 64 * 1024
     }
 
-    private fun consumeFromFront(count: Int) {
-        byteBuffer.copyInto(byteBuffer, 0, count, byteBufferSize)
-        byteBufferSize -= count
+    private fun advanceRead(count: Int) {
+        readOffset += count
+        if (readOffset == writeOffset) {
+            readOffset = 0
+            writeOffset = 0
+            if (byteBuffer.size > BUFFER_SHRINK_THRESHOLD) {
+                byteBuffer = ByteArray(0)
+            }
+        }
     }
 
     private fun drainPayloads(payloads: MutableList<Payload>) {
@@ -276,15 +319,16 @@ public class JsonRpcMessageDecoder(
 
         // Check if we have enough content (in bytes)
         val contentLength = expectedContentLength ?: return null
-        if (byteBufferSize < contentLength) {
+        if (availableBytes < contentLength) {
             return null // Need more data
         }
 
-        // Extract and decode the message
-        val jsonContentBytes = byteBuffer.copyOfRange(0, contentLength)
-        limits?.let { JsonNestingGuard(it.maxJsonNesting, codec.allowsComments).check(jsonContentBytes) }
-        val jsonContent = jsonContentBytes.decodeToString()
-        consumeFromFront(contentLength)
+        // Validate and decode the message directly from the unread slice
+        val bodyStart = readOffset
+        val bodyEnd = bodyStart + contentLength
+        limits?.let { JsonNestingGuard(it.maxJsonNesting, codec.allowsComments).check(byteBuffer, bodyStart, bodyEnd) }
+        val jsonContent = byteBuffer.decodeToString(startIndex = bodyStart, endIndex = bodyEnd)
+        advanceRead(contentLength)
 
         // Reset state for next message
         expectedContentLength = null
@@ -295,18 +339,18 @@ public class JsonRpcMessageDecoder(
     }
 
     private fun tryParseHeaders(): Boolean {
-        val delimiterBytes = headerDelimiterBytes
-        val headerEndIndex = byteBuffer.indexOf(delimiterBytes, byteBufferSize, headerSearchOffset)
+        val delimiterBytes = HEADER_DELIMITER_BYTES
+        val headerEndIndex = byteBuffer.indexOf(delimiterBytes, readOffset + headerSearchOffset, writeOffset)
         if (headerEndIndex < 0) {
-            if (byteBufferSize >= JsonRpcCodec.MAX_HEADER_LENGTH) {
+            if (availableBytes >= JsonRpcCodec.MAX_HEADER_LENGTH) {
                 throw JsonRpcProtocolException("Header exceeds ${JsonRpcCodec.MAX_HEADER_LENGTH} bytes")
             }
-            headerSearchOffset = maxOf(0, byteBufferSize - delimiterBytes.size + 1)
+            headerSearchOffset = maxOf(0, availableBytes - delimiterBytes.size + 1)
             return false
         }
         headerSearchOffset = 0
 
-        val headerSection = byteBuffer.copyOfRange(0, headerEndIndex).decodeToString()
+        val headerSection = byteBuffer.decodeToString(startIndex = readOffset, endIndex = headerEndIndex)
         expectedContentLength = parseHeaderLength(headerSection)
         validateContentTypeCharset(headerSection)
         limits?.let {
@@ -314,7 +358,7 @@ public class JsonRpcMessageDecoder(
                 throw JsonRpcProtocolException("Frame body exceeds ${it.maxFrameBodyBytes} bytes")
             }
         }
-        consumeFromFront(headerEndIndex + delimiterBytes.size)
+        advanceRead((headerEndIndex - readOffset) + delimiterBytes.size)
         headersParsed = true
         return true
     }
@@ -362,19 +406,19 @@ public class JsonRpcMessageDecoder(
     }
 
     /**
-     * Find the index of a byte array pattern within a byte array.
-     * Only searches within the first [limit] bytes.
+     * Find the index of a byte array pattern within `[start, end)`.
      * Returns -1 if not found.
      */
     private fun ByteArray.indexOf(
         pattern: ByteArray,
-        limit: Int,
         start: Int,
+        end: Int,
     ): Int {
-        if (pattern.isEmpty()) return 0
-        if (pattern.size > limit) return -1
+        if (pattern.isEmpty()) return start
+        val lastStart = end - pattern.size
+        if (start > lastStart) return -1
 
-        outer@ for (i in start..(limit - pattern.size)) {
+        outer@ for (i in start..lastStart) {
             for (j in pattern.indices) {
                 if (this[i + j] != pattern[j]) continue@outer
             }
@@ -391,3 +435,60 @@ public class JsonRpcProtocolException(
     message: String,
     cause: Throwable? = null,
 ) : Exception(message, cause)
+
+private val CONTENT_LENGTH_PREFIX_BYTES: ByteArray = "Content-Length: ".encodeToByteArray()
+private val HEADER_DELIMITER_BYTES: ByteArray = JsonRpcCodec.HEADER_DELIMITER.encodeToByteArray()
+private const val DECIMAL_RADIX: Int = 10
+private const val ASCII_ZERO: Int = '0'.code
+
+internal fun wireHeaderSize(contentLength: Int): Int =
+    CONTENT_LENGTH_PREFIX_BYTES.size + decimalDigitCount(contentLength) + HEADER_DELIMITER_BYTES.size
+
+internal fun frameWireBytes(contentBytes: ByteArray): ByteArray {
+    val length = contentBytes.size
+    val digitCount = decimalDigitCount(length)
+    val prefixSize = CONTENT_LENGTH_PREFIX_BYTES.size
+    val digitsEnd = prefixSize + digitCount
+    val suffixSize = HEADER_DELIMITER_BYTES.size
+    val frame = ByteArray(digitsEnd + suffixSize + length)
+    CONTENT_LENGTH_PREFIX_BYTES.copyInto(frame, destinationOffset = 0)
+    writeAsciiDigits(frame, digitsEnd, length)
+    HEADER_DELIMITER_BYTES.copyInto(frame, destinationOffset = digitsEnd)
+    contentBytes.copyInto(frame, destinationOffset = digitsEnd + suffixSize)
+    return frame
+}
+
+private fun decimalDigitCount(value: Int): Int {
+    var count = 1
+    var remaining = value
+    while (remaining >= DECIMAL_RADIX) {
+        remaining /= DECIMAL_RADIX
+        count++
+    }
+    return count
+}
+
+private fun writeAsciiDigits(
+    dest: ByteArray,
+    endExclusive: Int,
+    value: Int,
+) {
+    var pos = endExclusive
+    var remaining = value
+    do {
+        pos--
+        dest[pos] = (ASCII_ZERO + (remaining % DECIMAL_RADIX)).toByte()
+        remaining /= DECIMAL_RADIX
+    } while (remaining > 0)
+}
+
+private fun firstNonWhitespaceChar(text: String): Char {
+    for (index in 0 until text.length) {
+        val ch = text[index]
+        when (ch) {
+            ' ', '\t', '\n', '\r' -> Unit
+            else -> return ch
+        }
+    }
+    return '\u0000'
+}
