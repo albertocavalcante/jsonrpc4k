@@ -138,17 +138,24 @@ public class Connection(
 
     /**
      * Creates a bounded connection with fixed compact default JSON and outbound limits.
-     * No custom codec is accepted by this overload. See [OutboundResourceLimits] for the
-     * retained-byte boundary and the direct-collector reentrancy restriction.
+     * Pass `null` for [inboundLimits] to enforce outbound limits without inbound frame or
+     * application-byte limits. No custom codec is accepted by this overload. See
+     * [OutboundResourceLimits] for the retained-byte boundary and the direct-collector
+     * reentrancy restriction.
      */
     public constructor(
         policy: BoundedDispatchPolicy,
-        inboundLimits: InboundResourceLimits,
+        inboundLimits: InboundResourceLimits?,
         outboundLimits: OutboundResourceLimits,
         scope: CoroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob()),
         notificationErrorHandler: NotificationErrorHandler? = null,
     ) : this(JsonRpcCodec.Default, JsonRpcCodec.defaultJson, scope, notificationErrorHandler) {
-        decoder = JsonRpcMessageDecoder(JsonRpcCodec.Default, inboundLimits)
+        decoder =
+            if (inboundLimits != null) {
+                JsonRpcMessageDecoder(JsonRpcCodec.Default, inboundLimits)
+            } else {
+                JsonRpcMessageDecoder(JsonRpcCodec.Default)
+            }
         boundedOutgoing =
             BoundedOutgoing(
                 outboundLimits,
