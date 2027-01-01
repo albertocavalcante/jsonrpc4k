@@ -2,11 +2,13 @@ package io.jsonrpc4k.transport
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ProducerScope
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.buffer
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -18,20 +20,29 @@ import java.io.PrintStream
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 private val DEFAULT_CLOSE_TIMEOUT: Duration = 1.seconds
+private const val READER_THREAD_PREFIX = "jsonrpc4k-read-"
+private val readerThreadId = AtomicLong()
 
 /**
  * JVM [Transport] over an [InputStream] and an [OutputStream], both owned by the transport.
+ *
+ * [incoming] reads on a dedicated daemon thread into a bounded channel (`Channel.BUFFERED`) so backpressure holds
+ * while cancelling a collector returns immediately without closing [input] or waiting for a non-interruptible
+ * blocked read. On collector cancellation, the reader thread is marked inactive and interrupted so interruptible
+ * reads, backpressured sends, and timed-out reads exit promptly; any chunk returned by a still-blocked read after
+ * cancellation or [close] is dropped.
  *
  * EOF does not dispose the streams; call [close]. Concurrent [send] calls are serialized, so each payload is written
  * contiguously. [close] marks the transport closed, then closes the output first, so the peer sees EOF, and the input
  * second. Each stream is closed on a daemon thread and awaited for at most `closeTimeout`: a stream whose close
  * blocks, such as a process pipe or console held by a blocked reader or writer, finishes closing in the background
- * and a later [close] reports its outcome, so [close] never waits indefinitely for a live peer. A chunk that a
- * blocked read returns after [close] is dropped.
+ * and a later [close] reports its outcome, so [close] never waits indefinitely for a live peer.
  *
  * @param bufferSize maximum number of bytes read from the input at once.
  * @param closeTimeout longest wait for each stream to close; defaults to one second.
@@ -59,32 +70,64 @@ public class StreamTransport(
     )
 
     override val incoming: Flow<ByteArray> =
-        flow {
-            val buffer = ByteArray(bufferSize)
-            while (connected.get()) {
-                val bytesRead =
-                    try {
-                        input.read(buffer)
-                    } catch (ignored: SocketTimeoutException) {
-                        // Read timeouts exist so a cancelled collector can stop; keep polling otherwise.
-                        currentCoroutineContext().ensureActive()
-                        continue
-                    } catch (e: Exception) {
-                        if (connected.get()) throw TransportException("Read failed", e)
-                        break
-                    }
+        callbackFlow {
+            if (!connected.get()) {
+                close()
+                return@callbackFlow
+            }
+            val active = AtomicBoolean(true)
+            val reader =
+                thread(isDaemon = true, name = "$READER_THREAD_PREFIX${readerThreadId.incrementAndGet()}") {
+                    readLoop(active)
+                }
+            awaitClose {
+                active.set(false)
+                reader.interrupt()
+            }
+        }.buffer(Channel.BUFFERED)
 
+    private fun ProducerScope<ByteArray>.readLoop(active: AtomicBoolean) {
+        val buffer = ByteArray(bufferSize)
+        var failure: Throwable? = null
+        try {
+            while (isReading(active)) {
+                val bytesRead = readOnce(buffer) ?: continue
                 if (bytesRead < 0) {
                     connected.set(false)
                     break
                 }
-
-                // Closing ends incoming quietly, including a read that returns only after close().
-                if (bytesRead > 0 && connected.get()) {
-                    emit(buffer.copyOf(bytesRead))
-                }
+                // Closing or cancelling ends incoming quietly, including a read that returns only after teardown.
+                if (bytesRead > 0 && !deliverIfActive(active, buffer.copyOf(bytesRead))) break
             }
-        }.flowOn(Dispatchers.IO)
+        } catch (e: Exception) {
+            if (isReading(active)) failure = TransportException("Read failed", e)
+        } catch (e: Throwable) {
+            if (isReading(active)) failure = e
+        } finally {
+            close(failure)
+        }
+    }
+
+    private fun isReading(active: AtomicBoolean): Boolean = active.get() && connected.get()
+
+    private fun readOnce(buffer: ByteArray): Int? =
+        try {
+            input.read(buffer)
+        } catch (ignored: SocketTimeoutException) {
+            null
+        }
+
+    private fun ProducerScope<ByteArray>.deliverIfActive(
+        active: AtomicBoolean,
+        chunk: ByteArray,
+    ): Boolean {
+        if (!isReading(active)) return false
+        return try {
+            trySendBlocking(chunk).isSuccess
+        } catch (ignored: InterruptedException) {
+            false
+        }
+    }
 
     override suspend fun send(data: ByteArray) {
         ensureOpen()
@@ -156,8 +199,9 @@ public class StreamTransport(
 /**
  * Stdio transport for JVM: reads [System.in] and writes [System.out].
  *
- * The process's standard streams are not owned: closing the transport stops it without closing them, like the native
- * stdio transports. A read blocked on stdin returns only when input or EOF arrives, and its chunk is then dropped.
+ * The process's standard streams are not owned: closing the transport or cancelling [incoming] stops it without
+ * closing them, like the native stdio transports. Cancelling an [incoming] collector completes immediately; the
+ * daemon reader thread exits once any blocked stdin read returns (dropping that chunk) and never prevents JVM exit.
  * Nothing else may write to [System.out] while the transport is in use, or the framing breaks.
  */
 public class StdioTransport :
@@ -198,8 +242,8 @@ private class UnownedPrintStream(
 private const val READ_POLL_MILLIS = 100
 
 /**
- * A blocking socket read cannot be interrupted by coroutine cancellation, so reads time out
- * periodically and [StreamTransport] re-checks cancellation between attempts.
+ * A blocking socket read cannot be interrupted by thread interruption or coroutine cancellation, so reads time out
+ * periodically and [StreamTransport]'s reader daemon thread re-checks cancellation between attempts.
  */
 private fun pollingStream(socket: Socket): StreamTransport {
     socket.soTimeout = READ_POLL_MILLIS

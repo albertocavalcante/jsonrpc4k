@@ -5,7 +5,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -19,13 +22,17 @@ import java.io.OutputStream
 import java.io.PrintStream
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -241,6 +248,146 @@ class StreamCleanupTest {
             }
         }
 
+    @Test
+    fun `cancelling incoming completes promptly while blocked on a non interruptible read`() =
+        runBlocking(Dispatchers.Default) {
+            val input = NonInterruptibleBlockingInput()
+            val output = CloseOutput()
+            val transport = StreamTransport(input, output)
+            val received = CopyOnWriteArrayList<ByteArray>()
+            val collector = launch { transport.incoming.collect { received.add(it) } }
+            try {
+                withTimeout(5.seconds) { input.reading.await() }
+                val elapsed = measureTime { withTimeout(1.seconds) { collector.cancelAndJoin() } }
+                assertTrue(elapsed < 1.seconds, "cancelAndJoin took $elapsed")
+                assertEquals(0, input.closes.get())
+                assertTrue(transport.isConnected)
+                val readerThread = assertNotNull(input.readerThread.get())
+                assertTrue(readerThread.isDaemon, "reader thread ${readerThread.name} must be a daemon")
+            } finally {
+                input.release()
+            }
+            withTimeout(5.seconds) { input.readCompleted.await() }
+            val readerThread = assertNotNull(input.readerThread.get())
+            withTimeout(2.seconds) { while (readerThread.isAlive) delay(10) }
+            assertTrue(received.isEmpty(), "late chunk after cancellation must be dropped")
+            transport.close()
+            assertEquals(1, input.closes.get())
+        }
+
+    @Test
+    fun `stdio incoming stops immediately on cancellation and drops late chunks`() =
+        runBlocking(Dispatchers.Default) {
+            val originalIn = System.`in`
+            val originalOut = System.out
+            val input = NonInterruptibleBlockingInput()
+            val output = RecordingOutput()
+            System.setIn(input)
+            System.setOut(PrintStream(output, false))
+            try {
+                val transport = StdioTransport()
+                val received = CopyOnWriteArrayList<ByteArray>()
+                val collector = launch { transport.incoming.collect { received.add(it) } }
+                try {
+                    withTimeout(5.seconds) { input.reading.await() }
+                    withTimeout(1.seconds) { collector.cancelAndJoin() }
+                    assertEquals(0, input.closes.get())
+                } finally {
+                    input.release()
+                }
+                withTimeout(5.seconds) { input.readCompleted.await() }
+                val readerThread = assertNotNull(input.readerThread.get())
+                withTimeout(2.seconds) { while (readerThread.isAlive) delay(10) }
+                assertTrue(received.isEmpty(), "late stdin chunk after cancellation must be dropped")
+                transport.close()
+                assertEquals(0, input.closes.get())
+            } finally {
+                System.setIn(originalIn)
+                System.setOut(originalOut)
+            }
+        }
+
+    @Test
+    fun `socket reader daemon thread exits promptly after collector cancellation`() =
+        runBlocking(Dispatchers.Default) {
+            ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
+                val accepted = async(Dispatchers.IO) { listener.accept() }
+                val transport = SocketTransport.connect("127.0.0.1", listener.localPort)
+                try {
+                    withTimeout(5.seconds) { accepted.await() }.use { peer ->
+                        val before = readerThreads()
+                        val firstChunk = CompletableDeferred<ByteArray>()
+                        val collector =
+                            launch {
+                                transport.incoming.collect { chunk ->
+                                    firstChunk.complete(chunk)
+                                }
+                            }
+                        withContext(Dispatchers.IO) {
+                            peer.getOutputStream().write(byteArrayOf(7))
+                            peer.getOutputStream().flush()
+                        }
+                        assertContentEquals(byteArrayOf(7), withTimeout(5.seconds) { firstChunk.await() })
+                        val spawned = readerThreads() - before
+                        assertTrue(spawned.isNotEmpty(), "expected a dedicated reader daemon thread")
+                        assertTrue(spawned.all { it.isDaemon })
+
+                        withTimeout(1.seconds) { collector.cancelAndJoin() }
+                        withTimeout(1.seconds) {
+                            while (spawned.any { it.isAlive }) delay(10)
+                        }
+                        assertTrue(transport.isConnected)
+                    }
+                } finally {
+                    transport.close()
+                }
+            }
+        }
+
+    @Test
+    fun `incoming applies backpressure and exits reader thread when cancelled`() =
+        runBlocking(Dispatchers.Default) {
+            val input = CountingInput()
+            val output = CloseOutput()
+            val transport = StreamTransport(input, output, bufferSize = 1)
+            val firstReceived = CompletableDeferred<Unit>()
+            val collector =
+                launch {
+                    transport.incoming.collect {
+                        firstReceived.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            try {
+                withTimeout(5.seconds) { firstReceived.await() }
+                delay(150)
+                val readsWhilePaused = input.reads.get()
+                assertTrue(readsWhilePaused < 100, "expected bounded backpressure, saw $readsWhilePaused reads")
+                withTimeout(1.seconds) { collector.cancelAndJoin() }
+                val readerThread = assertNotNull(input.readerThread.get())
+                withTimeout(1.seconds) { while (readerThread.isAlive) delay(10) }
+            } finally {
+                collector.cancelAndJoin()
+                transport.close()
+            }
+        }
+
+    @Test
+    fun `read failure while connected propagates TransportException`() =
+        runBlocking(Dispatchers.Default) {
+            val failure = IOException("stream broke")
+            val transport = StreamTransport(FailingInput(failure), CloseOutput())
+            val reported = assertFailsWith<TransportException> { withTimeout(5.seconds) { transport.incoming.toList() } }
+            assertTrue(reported.hasCause(failure))
+            transport.close()
+        }
+
+    private fun readerThreads(): Set<Thread> =
+        Thread
+            .getAllStackTraces()
+            .keys
+            .filterTo(mutableSetOf()) { it.name.startsWith("jsonrpc4k-read-") }
+
     private fun Throwable.hasCause(original: Throwable): Boolean = generateSequence(this) { it.cause }.take(8).any { it === original }
 }
 
@@ -334,4 +481,90 @@ private class RecordingOutput : ByteArrayOutputStream() {
 
 private class FailingOutput : OutputStream() {
     override fun write(b: Int): Unit = throw IOException("standard output is gone")
+}
+
+/** Stand-in for System.in or an uninterruptible blocking pipe: ignores thread interruption until released. */
+private class NonInterruptibleBlockingInput : InputStream() {
+    private val gate = CountDownLatch(1)
+    private val readOnce = AtomicInteger()
+    val reading = CompletableDeferred<Unit>()
+    val readCompleted = CompletableDeferred<Unit>()
+    val readerThread = AtomicReference<Thread?>()
+    val closes = AtomicInteger()
+
+    override fun read(): Int = error("single-byte reads are not used")
+
+    override fun read(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ): Int {
+        if (readOnce.incrementAndGet() > 1) return -1
+        readerThread.set(Thread.currentThread())
+        reading.complete(Unit)
+        awaitUninterruptibly()
+        b[off] = 42
+        readCompleted.complete(Unit)
+        return 1
+    }
+
+    override fun close() {
+        closes.incrementAndGet()
+    }
+
+    fun release() = gate.countDown()
+
+    private fun awaitUninterruptibly() {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        var interrupted = false
+        try {
+            while (!awaitOnce(deadline)) {
+                interrupted = true
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun awaitOnce(deadline: Long): Boolean {
+        val remaining = deadline - System.nanoTime()
+        check(remaining > 0) { "Blocked read gate was not released" }
+        return try {
+            check(gate.await(remaining, TimeUnit.NANOSECONDS)) { "Blocked read gate was not released" }
+            true
+        } catch (ignored: InterruptedException) {
+            false
+        }
+    }
+}
+
+/** Produces single-byte chunks until closed, counting how many reads occurred. */
+private class CountingInput : InputStream() {
+    val reads = AtomicInteger()
+    val readerThread = AtomicReference<Thread?>()
+
+    override fun read(): Int = error("single-byte reads are not used")
+
+    override fun read(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ): Int {
+        readerThread.set(Thread.currentThread())
+        reads.incrementAndGet()
+        b[off] = 1
+        return 1
+    }
+}
+
+private class FailingInput(
+    private val failure: IOException,
+) : InputStream() {
+    override fun read(): Int = throw failure
+
+    override fun read(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ): Int = throw failure
 }
