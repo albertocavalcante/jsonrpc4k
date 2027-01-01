@@ -11,6 +11,7 @@ internal class BoundedOutgoing(
     private val haltIngress: () -> Unit = {},
     private val parentActive: () -> Boolean = { true },
     private val parentInactive: () -> Unit = {},
+    private val retainObservedMessages: Boolean = false,
     private val fail: (Throwable) -> Unit,
 ) {
     private data class State(
@@ -32,6 +33,8 @@ internal class BoundedOutgoing(
             val bytes: ByteArray,
             val onDequeued: (() -> Unit)?,
             override val lease: Lease,
+            val observedMessage: Message? = null,
+            val observedBatch: List<Message>? = null,
         ) : Item
 
         data class Barrier(
@@ -224,7 +227,8 @@ internal class BoundedOutgoing(
         onDequeued: (() -> Unit)? = null,
     ) = admitted {
         val bytes = encoder.encode(message)
-        transfer(Item.Frame(bytes, onDequeued, reserveOrdinary(bytes.size)))
+        val observed = if (retainObservedMessages) message else null
+        transfer(Item.Frame(bytes, onDequeued, reserveOrdinary(bytes.size), observedMessage = observed))
     }
 
     /**
@@ -241,7 +245,10 @@ internal class BoundedOutgoing(
         return try {
             val bytes = encoder.encode(message)
             val lease = reserve(bytes.size, control = false)
-            if (lease != null) transfer(Item.Frame(bytes, onDequeued, lease))
+            if (lease != null) {
+                val observed = if (retainObservedMessages) message else null
+                transfer(Item.Frame(bytes, onDequeued, lease, observedMessage = observed))
+            }
             lease != null
         } catch (_: Throwable) {
             false
@@ -260,7 +267,8 @@ internal class BoundedOutgoing(
     ) = withProducer {
         admitted {
             val bytes = encoder.encode(messages)
-            transfer(Item.Frame(bytes, onDequeued, reserveOrdinary(bytes.size)))
+            val observed = if (retainObservedMessages) messages else null
+            transfer(Item.Frame(bytes, onDequeued, reserveOrdinary(bytes.size), observedBatch = observed))
         }
     }
 
@@ -292,7 +300,8 @@ internal class BoundedOutgoing(
         val bytes = encoder.encode(message)
         val lease = reserve(bytes.size, true)
         if (lease != null) {
-            transfer(Item.Frame(bytes, onDequeued, lease))
+            val observed = if (retainObservedMessages) message else null
+            transfer(Item.Frame(bytes, onDequeued, lease, observedMessage = observed))
             return OfferResult.ACCEPTED
         }
         if (state.value.deliveryLost) return OfferResult.TERMINAL_TRANSITION

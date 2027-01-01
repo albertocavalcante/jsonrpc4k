@@ -225,11 +225,14 @@ class DispatcherBehaviorTest {
             var reportedException: Exception? = null
             val dispatcher =
                 Dispatcher(
-                    notificationErrorHandler =
-                        NotificationErrorHandler { method, exception ->
-                            reportedMethod = method
-                            reportedException = exception
-                        },
+                    hooks =
+                        ConnectionHooks(
+                            onNotificationError =
+                                NotificationErrorHandler { method, exception ->
+                                    reportedMethod = method
+                                    reportedException = exception
+                                },
+                        ),
                 )
             val peer = dispatcher.newPeer()
 

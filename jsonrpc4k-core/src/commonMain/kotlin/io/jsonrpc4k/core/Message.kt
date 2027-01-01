@@ -330,7 +330,7 @@ public data class ResponseError(
          * @param data Optional additional error data.
          */
         public fun internalError(
-            message: String,
+            message: String = "Internal error",
             data: JsonElement? = null,
         ): ResponseError = ResponseError(INTERNAL_ERROR, message, data)
 

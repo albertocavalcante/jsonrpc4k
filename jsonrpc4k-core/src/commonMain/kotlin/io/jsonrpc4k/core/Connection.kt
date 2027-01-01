@@ -60,9 +60,11 @@ public class Connection(
     private val codec: JsonRpcCodec = JsonRpcCodec.Default,
     @PublishedApi internal val json: Json = JsonRpcCodec.defaultJson,
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob()),
-    notificationErrorHandler: NotificationErrorHandler? = null,
+    hooks: ConnectionHooks = ConnectionHooks.None,
 ) {
-    @PublishedApi internal val dispatcher: Dispatcher = Dispatcher(json, notificationErrorHandler)
+    private val messageObserver: MessageObserver? = hooks.onMessage
+
+    @PublishedApi internal val dispatcher: Dispatcher = Dispatcher(json, hooks)
     internal val peer: PeerDispatcher = dispatcher.newPeer()
     private val requestIds = RequestIds()
 
@@ -116,8 +118,8 @@ public class Connection(
         codec: JsonRpcCodec = JsonRpcCodec.Default,
         json: Json = JsonRpcCodec.defaultJson,
         scope: CoroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob()),
-        notificationErrorHandler: NotificationErrorHandler? = null,
-    ) : this(codec, json, scope, notificationErrorHandler) {
+        hooks: ConnectionHooks = ConnectionHooks.None,
+    ) : this(codec, json, scope, hooks) {
         boundedPump =
             BoundedDispatchPump(policy, decoder, peer, CoroutineScope(scope.coroutineContext + connectionJob), PumpOutput(), null)
     }
@@ -129,8 +131,8 @@ public class Connection(
         codec: JsonRpcCodec = JsonRpcCodec.Default,
         json: Json = JsonRpcCodec.defaultJson,
         scope: CoroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob()),
-        notificationErrorHandler: NotificationErrorHandler? = null,
-    ) : this(codec, json, scope, notificationErrorHandler) {
+        hooks: ConnectionHooks = ConnectionHooks.None,
+    ) : this(codec, json, scope, hooks) {
         decoder = JsonRpcMessageDecoder(codec, limits)
         boundedPump =
             BoundedDispatchPump(policy, decoder, peer, CoroutineScope(scope.coroutineContext + connectionJob), PumpOutput(), limits)
@@ -148,8 +150,8 @@ public class Connection(
         inboundLimits: InboundResourceLimits?,
         outboundLimits: OutboundResourceLimits,
         scope: CoroutineScope = CoroutineScope(Dispatchers.Default + SupervisorJob()),
-        notificationErrorHandler: NotificationErrorHandler? = null,
-    ) : this(JsonRpcCodec.Default, JsonRpcCodec.defaultJson, scope, notificationErrorHandler) {
+        hooks: ConnectionHooks = ConnectionHooks.None,
+    ) : this(JsonRpcCodec.Default, JsonRpcCodec.defaultJson, scope, hooks) {
         decoder =
             if (inboundLimits != null) {
                 JsonRpcMessageDecoder(JsonRpcCodec.Default, inboundLimits)
@@ -166,6 +168,7 @@ public class Connection(
                 },
                 parentActive = { scope.coroutineContext[Job]?.isActive != false },
                 parentInactive = { transitionClosed(mutableState, boundedOutgoing, outgoingDrain) },
+                retainObservedMessages = messageObserver != null,
             )
         boundedPump =
             BoundedDispatchPump(policy, decoder, peer, CoroutineScope(scope.coroutineContext + connectionJob), PumpOutput(), inboundLimits)
@@ -178,6 +181,7 @@ public class Connection(
     /** Writes the replies of the bounded pump to this connection's outgoing queue. */
     private inner class PumpOutput : DispatchOutput {
         override val isTerminating: Boolean get() = boundedOutgoing?.isTerminating == true
+        override val inboundObserver: MessageObserver? get() = messageObserver
 
         override suspend fun send(
             response: ResponseMessage,
@@ -260,6 +264,7 @@ public class Connection(
                         try {
                             when (item) {
                                 is BoundedOutgoing.Item.Frame -> {
+                                    messageObserver.observeBoundedFrame(item.observedMessage, item.observedBatch)
                                     item.onDequeued?.invoke()
                                     emit(item.bytes)
                                 }
@@ -287,12 +292,16 @@ public class Connection(
                 for (item in outgoingMessages) {
                     when (item) {
                         is OutgoingItem.Frame -> {
+                            val bytes = codec.encode(item.message)
+                            messageObserver.observeSafely(MessageDirection.Outbound, item.message)
                             item.onDequeued?.invoke()
-                            emit(codec.encode(item.message))
+                            emit(bytes)
                         }
                         is OutgoingItem.Batch -> {
+                            val bytes = codec.encode(item.messages)
+                            messageObserver.observeBatchSafely(MessageDirection.Outbound, item.messages)
                             item.onDequeued()
-                            emit(codec.encode(item.messages))
+                            emit(bytes)
                         }
                         is OutgoingItem.Barrier -> item.completion.complete(Unit)
                     }
@@ -354,6 +363,16 @@ public class Connection(
     }
 
     /**
+     * Register a request handler for a method that also receives the incoming [RequestId].
+     */
+    public suspend fun onRequestWithId(
+        method: String,
+        handler: RequestWithIdHandler,
+    ) {
+        dispatcher.onRequestWithId(method, handler)
+    }
+
+    /**
      * Register a notification handler for a method.
      */
     public suspend fun onNotification(
@@ -370,31 +389,31 @@ public class Connection(
         method: String,
         crossinline handler: suspend (P) -> R,
     ) {
-        onRequest(
+        dispatcher.onRequestWithId(
             method = method,
             paramSerializer = serializer<P>(),
             resultSerializer = serializer<R>(),
             acceptsNullParams = null is P,
-        ) { params ->
+        ) { _, params ->
             handler(params)
         }
     }
 
-    @PublishedApi
-    internal suspend fun <P, R> onRequest(
+    /**
+     * Register a typed request handler that also receives the incoming [RequestId].
+     */
+    public suspend inline fun <reified P, reified R> onRequestWithId(
         method: String,
-        paramSerializer: KSerializer<P>,
-        resultSerializer: KSerializer<R>,
-        acceptsNullParams: Boolean,
-        handler: suspend (P) -> R,
+        crossinline handler: suspend (RequestId, P) -> R,
     ) {
-        dispatcher.onRequest(
+        dispatcher.onRequestWithId(
             method = method,
-            paramSerializer = paramSerializer,
-            resultSerializer = resultSerializer,
-            acceptsNullParams = acceptsNullParams,
-            handler = handler,
-        )
+            paramSerializer = serializer<P>(),
+            resultSerializer = serializer<R>(),
+            acceptsNullParams = null is P,
+        ) { id, params ->
+            handler(id, params)
+        }
     }
 
     /**
@@ -404,28 +423,13 @@ public class Connection(
         method: String,
         crossinline handler: suspend (P) -> Unit,
     ) {
-        onNotification(
+        dispatcher.onNotification(
             method = method,
             paramSerializer = serializer<P>(),
             acceptsNullParams = null is P,
         ) { params ->
             handler(params)
         }
-    }
-
-    @PublishedApi
-    internal suspend fun <P> onNotification(
-        method: String,
-        paramSerializer: KSerializer<P>,
-        acceptsNullParams: Boolean,
-        handler: suspend (P) -> Unit,
-    ) {
-        dispatcher.onNotification(
-            method = method,
-            paramSerializer = paramSerializer,
-            acceptsNullParams = acceptsNullParams,
-            handler = handler,
-        )
     }
 
     /**
@@ -588,8 +592,12 @@ public class Connection(
                 // TODO(#49): Bound ingress and support ordered full-duplex dispatch and recovery.
                 for (payload in decoder.feed(data)) {
                     when (payload) {
-                        is Payload.Single -> peer.dispatch(payload.message)?.let { outgoingMessages.send(OutgoingItem.Frame(it)) }
+                        is Payload.Single -> {
+                            messageObserver.observeSafely(MessageDirection.Inbound, payload.message)
+                            peer.dispatch(payload.message)?.let { outgoingMessages.send(OutgoingItem.Frame(it)) }
+                        }
                         is Payload.Batch -> {
+                            messageObserver.observeInboundBatchSafely(payload.entries)
                             val responses = peer.dispatch(payload)
                             if (responses.isNotEmpty()) outgoingMessages.send(OutgoingItem.Batch(responses) {})
                         }
