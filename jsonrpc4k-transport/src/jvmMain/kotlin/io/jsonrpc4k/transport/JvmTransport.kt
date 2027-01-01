@@ -2,12 +2,10 @@ package io.jsonrpc4k.transport
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -84,7 +82,7 @@ public class StreamTransport(
                 active.set(false)
                 reader.interrupt()
             }
-        }.buffer(Channel.BUFFERED)
+        }
 
     private fun ProducerScope<ByteArray>.readLoop(active: AtomicBoolean) {
         val buffer = ByteArray(bufferSize)
@@ -102,7 +100,8 @@ public class StreamTransport(
         } catch (e: Exception) {
             if (isReading(active)) failure = TransportException("Read failed", e)
         } catch (e: Throwable) {
-            if (isReading(active)) failure = e
+            if (!close(e)) throw e
+            return
         } finally {
             close(failure)
         }

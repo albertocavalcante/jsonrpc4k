@@ -12,6 +12,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -382,6 +383,37 @@ class StreamCleanupTest {
             transport.close()
         }
 
+    @Test
+    fun `fatal error during active read propagates to collector`() =
+        runBlocking(Dispatchers.Default) {
+            val fatal = AssertionError("fatal active read")
+            val transport = StreamTransport(ThrowingInput(fatal), CloseOutput())
+            val reported = assertFailsWith<AssertionError> { withTimeout(5.seconds) { transport.incoming.toList() } }
+            assertTrue(reported.hasCause(fatal))
+            transport.close()
+        }
+
+    @Test
+    fun `fatal error during read after close still propagates to collector`() =
+        runBlocking(Dispatchers.Default) {
+            supervisorScope {
+                val fatal = AssertionError("fatal read during teardown")
+                val input = GatedFatalInput(fatal)
+                val transport = StreamTransport(input, CloseOutput())
+                val collector = async { transport.incoming.toList() }
+                try {
+                    withTimeout(5.seconds) { input.reading.await() }
+                    transport.close()
+                    assertFalse(transport.isConnected)
+                    input.release()
+                    val reported = assertFailsWith<AssertionError> { withTimeout(5.seconds) { collector.await() } }
+                    assertTrue(reported.hasCause(fatal))
+                } finally {
+                    input.release()
+                }
+            }
+        }
+
     private fun readerThreads(): Set<Thread> =
         Thread
             .getAllStackTraces()
@@ -567,4 +599,38 @@ private class FailingInput(
         off: Int,
         len: Int,
     ): Int = throw failure
+}
+
+private class ThrowingInput(
+    private val failure: Throwable,
+) : InputStream() {
+    override fun read(): Int = throw failure
+
+    override fun read(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ): Int = throw failure
+}
+
+/** Blocks in read until released, then throws a fatal error even if the transport was already closed. */
+private class GatedFatalInput(
+    private val failure: Error,
+) : InputStream() {
+    private val gate = CountDownLatch(1)
+    val reading = CompletableDeferred<Unit>()
+
+    override fun read(): Int = error("single-byte reads are not used")
+
+    override fun read(
+        b: ByteArray,
+        off: Int,
+        len: Int,
+    ): Int {
+        reading.complete(Unit)
+        check(gate.await(10, TimeUnit.SECONDS)) { "Fatal read gate was not released" }
+        throw failure
+    }
+
+    fun release() = gate.countDown()
 }
