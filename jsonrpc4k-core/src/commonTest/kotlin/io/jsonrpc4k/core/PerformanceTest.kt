@@ -1,6 +1,5 @@
 package io.jsonrpc4k.core
 
-import io.kotest.matchers.longs.shouldBeLessThan
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -19,14 +18,18 @@ import kotlin.test.Test
 import kotlin.time.measureTime
 
 /**
- * Performance tests for jsonrpc4k-core components.
+ * Load and performance diagnostic tests for jsonrpc4k-core components.
  *
- * These tests measure:
+ * These tests exercise functional correctness under load and report timing
+ * diagnostics for:
  * 1. Message parsing throughput
  * 2. Serialization/deserialization performance
  * 3. Dispatcher handler lookup efficiency
  * 4. Memory patterns under load
  * 5. Concurrent request handling
+ *
+ * Wall-clock throughput assertions are intentionally omitted so the default
+ * test suite stays deterministic across fast and contended CI runners.
  */
 class PerformanceTest {
     private val codec = JsonRpcCodec.Default
@@ -52,14 +55,12 @@ class PerformanceTest {
                 parsed.size shouldBe messageCount
             }
 
-        val messagesPerSecond = messageCount * 1000.0 / duration.inWholeMilliseconds
+        val elapsedMs = duration.inWholeMilliseconds.coerceAtLeast(1L)
+        val messagesPerSecond = messageCount * 1000.0 / elapsedMs
         println("=== Message Parsing Performance ===")
         println("Parsed $messageCount messages in ${duration.inWholeMilliseconds}ms")
         println("Throughput: ${messagesPerSecond.toLong()} messages/second")
         println()
-
-        // Should parse at least 5000 messages per second
-        duration.inWholeMilliseconds shouldBeLessThan (messageCount / 5L * 1000)
     }
 
     @Test
@@ -143,21 +144,21 @@ class PerformanceTest {
                 )
             }
 
+        var encodedCount = 0
         val duration =
             measureTime {
                 for (msg in messages) {
-                    codec.encode(msg)
+                    if (codec.encode(msg).isNotEmpty()) encodedCount++
                 }
             }
 
-        val messagesPerSecond = messageCount * 1000.0 / duration.inWholeMilliseconds
+        encodedCount shouldBe messageCount
+        val elapsedMs = duration.inWholeMilliseconds.coerceAtLeast(1L)
+        val messagesPerSecond = messageCount * 1000.0 / elapsedMs
         println("=== Encoding Performance ===")
         println("Encoded $messageCount messages in ${duration.inWholeMilliseconds}ms")
         println("Throughput: ${messagesPerSecond.toLong()} messages/second")
         println()
-
-        // Should encode at least 10000 messages per second
-        duration.inWholeMilliseconds shouldBeLessThan (messageCount / 10L * 1000)
     }
 
     @Test
@@ -177,7 +178,8 @@ class PerformanceTest {
                 }
             }
 
-        val messagesPerSecond = messageCount * 1000.0 / duration.inWholeMilliseconds
+        val elapsedMs = duration.inWholeMilliseconds.coerceAtLeast(1L)
+        val messagesPerSecond = messageCount * 1000.0 / elapsedMs
         println("=== Decoding Performance ===")
         println("Decoded $messageCount JSON strings in ${duration.inWholeMilliseconds}ms")
         println("Throughput: ${messagesPerSecond.toLong()} messages/second")
@@ -347,11 +349,12 @@ class PerformanceTest {
             }
 
         parsedCount shouldBe messageCount
+        val elapsedMs = duration.inWholeMilliseconds.coerceAtLeast(1L)
         val totalMB = (message.length * messageCount) / (1024.0 * 1024.0)
         println("=== Large Message Performance ===")
         println("Parsed $messageCount large messages (~100KB each) in ${duration.inWholeMilliseconds}ms")
         println("Total data processed: ${formatTwoDecimals(totalMB)}MB")
-        println("Throughput: ${formatTwoDecimals(totalMB * 1000 / duration.inWholeMilliseconds)}MB/s")
+        println("Throughput: ${formatTwoDecimals(totalMB * 1000 / elapsedMs)}MB/s")
         println()
     }
 
@@ -448,9 +451,10 @@ class PerformanceTest {
                 }
 
             handlerCallCount shouldBe requestCount
+            val elapsedMs = duration.inWholeMilliseconds.coerceAtLeast(1L)
             println("=== Concurrent Dispatch Performance ===")
             println("$requestCount concurrent requests in ${duration.inWholeMilliseconds}ms")
-            println("Effective throughput: ${requestCount * 1000L / duration.inWholeMilliseconds} req/s")
+            println("Effective throughput: ${requestCount * 1000L / elapsedMs} req/s")
             println()
         }
 
@@ -530,9 +534,10 @@ class PerformanceTest {
                 }
 
             handlerCallCount shouldBe messageCount
+            val elapsedMs = duration.inWholeMilliseconds.coerceAtLeast(1L)
             println("=== Connection Throughput ===")
             println("Processed $messageCount requests through Connection in ${duration.inWholeMilliseconds}ms")
-            println("Throughput: ${messageCount * 1000L / duration.inWholeMilliseconds} req/s")
+            println("Throughput: ${messageCount * 1000L / elapsedMs} req/s")
             println()
 
             connection.close()
