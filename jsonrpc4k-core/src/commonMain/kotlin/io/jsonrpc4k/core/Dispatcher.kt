@@ -28,6 +28,23 @@ public fun interface RequestHandler {
 }
 
 /**
+ * A handler for JSON-RPC requests that also receives the incoming [RequestId].
+ */
+public fun interface RequestWithIdHandler {
+    /**
+     * Handle a request and return a result.
+     * @param id The incoming JSON-RPC request ID
+     * @param params The request parameters (may be null)
+     * @return The result to send back (may be null for void methods)
+     * @throws Exception If an error occurs, it will be converted to a ResponseError
+     */
+    public suspend fun handle(
+        id: RequestId,
+        params: JsonElement?,
+    ): JsonElement?
+}
+
+/**
  * A handler for JSON-RPC notifications.
  */
 public fun interface NotificationHandler {
@@ -39,22 +56,6 @@ public fun interface NotificationHandler {
 }
 
 /**
- * Callback invoked when a notification handler throws an exception.
- *
- * Since JSON-RPC notifications have no response, errors cannot be reported
- * to the sender. This callback allows the host to log or handle such errors.
- *
- * @param method The notification method that failed.
- * @param exception The exception thrown by the handler.
- */
-public fun interface NotificationErrorHandler {
-    public fun onError(
-        method: String,
-        exception: Exception,
-    )
-}
-
-/**
  * The routing table of a JSON-RPC endpoint: the request and notification handlers, by method.
  *
  * A dispatcher holds no per-peer state, so one instance may serve any number of connections. Request
@@ -63,18 +64,20 @@ public fun interface NotificationErrorHandler {
  * therefore never reaches a request of another peer that has the same id.
  *
  * @param json The JSON configuration used for serialization/deserialization.
- * @param notificationErrorHandler Optional handler invoked when a notification handler throws.
- *   By default, notification handler exceptions are silently ignored per the JSON-RPC spec
- *   (notifications have no response). Provide a handler to log or react to these errors.
+ * @param hooks Optional lifecycle hooks. [ConnectionHooks.onRequestError] and
+ *   [ConnectionHooks.onNotificationError] are invoked on uncaught handler exceptions;
+ *   [ConnectionHooks.onMessage] is observed at the [Connection] layer.
  */
 public class Dispatcher(
     @PublishedApi internal val json: Json = JsonRpcCodec.defaultJson,
-    private val notificationErrorHandler: NotificationErrorHandler? = null,
+    hooks: ConnectionHooks = ConnectionHooks.None,
 ) {
+    private val requestErrorHandler: RequestErrorHandler? = hooks.onRequestError
+    private val notificationErrorHandler: NotificationErrorHandler? = hooks.onNotificationError
     private val mutex = Mutex()
 
     @Volatile
-    private var requestHandlers: Map<String, RequestHandler> = emptyMap()
+    private var requestHandlers: Map<String, RequestWithIdHandler> = emptyMap()
 
     @Volatile
     private var notificationHandlers: Map<String, NotificationHandler> = emptyMap()
@@ -88,6 +91,16 @@ public class Dispatcher(
     public suspend fun onRequest(
         method: String,
         handler: RequestHandler,
+    ) {
+        onRequestWithId(method) { _, params -> handler.handle(params) }
+    }
+
+    /**
+     * Register a request handler for a method that also receives the incoming [RequestId].
+     */
+    public suspend fun onRequestWithId(
+        method: String,
+        handler: RequestWithIdHandler,
     ) {
         mutex.withLock {
             requestHandlers = requestHandlers + (method to handler)
@@ -113,25 +126,42 @@ public class Dispatcher(
         method: String,
         crossinline handler: suspend (P) -> R,
     ) {
-        onRequest(
+        onRequestWithId(
             method = method,
             paramSerializer = serializer<P>(),
             resultSerializer = serializer<R>(),
             acceptsNullParams = null is P,
-        ) { params ->
+        ) { _, params ->
             handler(params)
         }
     }
 
+    /**
+     * Register a typed request handler that also receives the incoming [RequestId].
+     */
+    public suspend inline fun <reified P, reified R> onRequestWithId(
+        method: String,
+        crossinline handler: suspend (RequestId, P) -> R,
+    ) {
+        onRequestWithId(
+            method = method,
+            paramSerializer = serializer<P>(),
+            resultSerializer = serializer<R>(),
+            acceptsNullParams = null is P,
+        ) { id, params ->
+            handler(id, params)
+        }
+    }
+
     @PublishedApi
-    internal suspend fun <P, R> onRequest(
+    internal suspend fun <P, R> onRequestWithId(
         method: String,
         paramSerializer: KSerializer<P>,
         resultSerializer: KSerializer<R>,
         acceptsNullParams: Boolean,
-        handler: suspend (P) -> R,
+        handler: suspend (RequestId, P) -> R,
     ) {
-        onRequest(method) { params ->
+        onRequestWithId(method) { id, params ->
             val typedParams: P =
                 if (params != null) {
                     json.decodeFromJsonElement(paramSerializer, params)
@@ -141,7 +171,7 @@ public class Dispatcher(
                 } else {
                     throw JsonRpcException(ResponseError.INVALID_PARAMS, "Missing required params for method")
                 }
-            val result = handler(typedParams)
+            val result = handler(id, typedParams)
             if (result != null) {
                 json.encodeToJsonElement(resultSerializer, result)
             } else {
@@ -203,9 +233,9 @@ public class Dispatcher(
         return try {
             val result =
                 if (inbound != null) {
-                    inbound.runCancellable(request.id) { handler.handle(request.params) }
+                    inbound.runCancellable(request.id) { handler.handle(request.id, request.params) }
                 } else {
-                    handler.handle(request.params)
+                    handler.handle(request.id, request.params)
                 }
             ResponseMessage.success(request.id, result)
         } catch (e: CancellationException) {
@@ -213,10 +243,11 @@ public class Dispatcher(
         } catch (e: JsonRpcException) {
             ResponseMessage.error(request.id, e.toResponseError())
         } catch (e: Exception) {
+            val mapped = requestErrorHandler.invokeSafely(request.method, request.id, e)
             // Don't expose exception details for security (SEC-001)
             ResponseMessage.error(
                 request.id,
-                ResponseError.internalError("Internal error"),
+                mapped ?: ResponseError.internalError(),
             )
         }
     }
@@ -229,7 +260,7 @@ public class Dispatcher(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            notificationErrorHandler?.onError(notification.method, e)
+            notificationErrorHandler.invokeSafely(notification.method, e)
         }
     }
 

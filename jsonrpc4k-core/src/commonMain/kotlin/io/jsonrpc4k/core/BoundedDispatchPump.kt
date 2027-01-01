@@ -31,6 +31,7 @@ internal enum class OfferResult { ACCEPTED, TERMINAL_TRANSITION, REJECTED }
 
 internal interface DispatchOutput {
     val isTerminating: Boolean get() = false
+    val inboundObserver: MessageObserver? get() = null
 
     suspend fun send(
         response: ResponseMessage,
@@ -249,8 +250,14 @@ internal class BoundedDispatchPump(
     ) {
         if (output.isTerminating) throw CancellationException("Connection is terminating")
         when (payload) {
-            is Payload.Single -> admitMessage(payload.message, bodyBytes, slot = null)
-            is Payload.Batch -> admitBatch(payload, bodyBytes)
+            is Payload.Single -> {
+                output.inboundObserver.observeSafely(MessageDirection.Inbound, payload.message)
+                admitMessage(payload.message, bodyBytes, slot = null)
+            }
+            is Payload.Batch -> {
+                output.inboundObserver.observeInboundBatchSafely(payload.entries)
+                admitBatch(payload, bodyBytes)
+            }
             is Payload.Invalid -> {
                 if (output.offer(payload.response) == OfferResult.REJECTED) {
                     throw JsonRpcProtocolException("Outgoing response queue is full")
