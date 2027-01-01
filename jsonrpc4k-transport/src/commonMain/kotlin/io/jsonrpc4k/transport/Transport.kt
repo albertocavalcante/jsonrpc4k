@@ -20,9 +20,11 @@ import kotlinx.coroutines.flow.Flow
  * - **Close.** [close] is idempotent, never blocks indefinitely on a live peer, and is safe to call
  *   from a cancelled coroutine. Closing the transport signals EOF to the peer and makes a pending
  *   [incoming] collection complete quietly (no exception). [isConnected] is `false` after close.
- * - **Send.** [send] writes the whole chunk or fails; concurrent calls are serialized. After close,
- *   or after the peer has gone away, it throws [TransportException]. Platforms that cannot provide
- *   a transport kind at all throw [UnsupportedTransportException].
+ * - **Send.** [send] writes the whole chunk or fails; concurrent calls are serialized. After
+ *   incoming EOF on a half-closed stream or socket, [send] continues writing to the still-open
+ *   output side until [close] is called or the write fails. After [close], or after the peer has
+ *   gone away, it throws [TransportException]. Platforms that cannot provide a transport kind at
+ *   all throw [UnsupportedTransportException].
  * - **Ownership.** A session never closes the transport it was given; whoever created the transport
  *   closes it.
  */
@@ -36,6 +38,9 @@ public interface Transport {
     /**
      * Send a chunk of bytes over the transport.
      *
+     * Remains usable after [incoming] hits EOF on a half-closed stream or socket so pending
+     * responses can still be drained before calling [close].
+     *
      * @throws TransportException if the transport is closed, the peer is gone or the write fails.
      */
     public suspend fun send(data: ByteArray)
@@ -47,6 +52,9 @@ public interface Transport {
 
     /**
      * Whether the transport is currently connected/open. `false` after EOF or [close].
+     *
+     * After input EOF on a half-closed stream or socket, [isConnected] becomes `false` while
+     * [send] continues writing to the open output side until [close] is called or a write fails.
      */
     public val isConnected: Boolean
 }

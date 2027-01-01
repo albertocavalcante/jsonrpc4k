@@ -141,6 +141,9 @@ internal actual suspend fun connectTcp(
 /**
  * Windows implementation of Transport using file descriptors for stdio.
  * Uses POSIX-compatible read/write for console I/O.
+ *
+ * After stdin reaches EOF, [isConnected] becomes `false` while [send] continues writing to stdout
+ * until [close] is called or the write fails.
  */
 @OptIn(ExperimentalForeignApi::class)
 internal class MingwStdioTransport(
@@ -154,28 +157,31 @@ internal class MingwStdioTransport(
         ensureBinaryStdio()
     }
 
-    // 0 = connected, 1 = disconnected
-    private val connected = AtomicInt(0)
+    // 0 = open, 1 = close() was called
+    private val closing = AtomicInt(0)
+
+    // 0 = reading, 1 = EOF or a read failure was seen
+    private val eof = AtomicInt(0)
 
     override val incoming: Flow<ByteArray> =
         flow {
             memScoped {
                 val buffer = allocArray<ByteVar>(bufferSize)
-                while (connected.value == 0) {
+                while (closing.value == 0 && eof.value == 0) {
                     val bytesRead = read(readFd, buffer, bufferSize.toUInt())
 
                     when {
                         bytesRead < 0 -> {
                             val err = errno
                             if (err == EINTR) continue
-                            if (connected.value == 0) {
-                                connected.compareAndSet(0, 1)
+                            if (closing.value == 0) {
+                                eof.compareAndSet(0, 1)
                                 throw TransportException("Read failed: error $err")
                             }
                             break
                         }
                         bytesRead == 0 -> {
-                            connected.compareAndSet(0, 1)
+                            eof.compareAndSet(0, 1)
                             break
                         }
                         else -> {
@@ -189,13 +195,16 @@ internal class MingwStdioTransport(
 
     override suspend fun send(data: ByteArray): Unit =
         withContext(Dispatchers.Default) {
-            if (connected.value != 0) {
+            if (closing.value != 0) {
                 throw TransportException("Transport is closed")
             }
 
             data.usePinned { pinned ->
                 var offset = 0
                 while (offset < data.size) {
+                    if (closing.value != 0) {
+                        throw TransportException("Transport is closed")
+                    }
                     val bytesWritten =
                         write(
                             writeFd,
@@ -221,12 +230,12 @@ internal class MingwStdioTransport(
         }
 
     override suspend fun close() {
-        connected.compareAndSet(0, 1)
+        closing.compareAndSet(0, 1)
         // Don't close stdin/stdout
     }
 
     override val isConnected: Boolean
-        get() = connected.value == 0
+        get() = closing.value == 0 && eof.value == 0
 }
 
 /**
@@ -250,7 +259,9 @@ internal class MingwStdioTransport(
  *
  * [close] works from a cancelled coroutine. It sends FIN with `shutdown(SD_SEND)` at once, so the peer sees EOF
  * after the bytes already sent, and then closes the socket under the read and write locks, so a concurrent read or
- * write never reaches a handle that was closed and reused. EOF does not release the socket; [close] does.
+ * write never reaches a handle that was closed and reused. EOF sets [isConnected] to `false` without releasing
+ * the socket or blocking [send], which continues writing to the open outbound side until [close] is called or the
+ * write fails.
  */
 @OptIn(ExperimentalForeignApi::class)
 internal class MingwSocketTransport internal constructor(
@@ -321,7 +332,7 @@ internal class MingwSocketTransport internal constructor(
     }
 
     override suspend fun send(data: ByteArray) {
-        if (!isConnected) throw TransportException("Transport is closed")
+        if (closing.value != 0) throw TransportException("Transport is closed")
         withContext(Dispatchers.IO) {
             writeLock.withLock {
                 data.usePinned { pinned ->

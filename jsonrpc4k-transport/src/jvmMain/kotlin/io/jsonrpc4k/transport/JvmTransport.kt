@@ -36,11 +36,14 @@ private val readerThreadId = AtomicLong()
  * reads, backpressured sends, and timed-out reads exit promptly; any chunk returned by a still-blocked read after
  * cancellation or [close] is dropped.
  *
- * EOF does not dispose the streams; call [close]. Concurrent [send] calls are serialized, so each payload is written
- * contiguously. [close] marks the transport closed, then closes the output first, so the peer sees EOF, and the input
- * second. Each stream is closed on a daemon thread and awaited for at most `closeTimeout`: a stream whose close
- * blocks, such as a process pipe or console held by a blocked reader or writer, finishes closing in the background
- * and a later [close] reports its outcome, so [close] never waits indefinitely for a live peer.
+ * EOF sets [isConnected] to `false` without disposing the streams or closing the output side: [send] continues
+ * writing to [output] until [close] is called or a write fails, so half-closed pipes and sockets can drain
+ * pending responses. Call [close] afterwards to dispose the streams. Concurrent [send] calls are serialized, so
+ * each payload is written contiguously. [close] marks the transport closed, then closes the output first, so the
+ * peer sees EOF, and the input second. Each stream is closed on a daemon thread and awaited for at most
+ * `closeTimeout`: a stream whose close blocks, such as a process pipe or console held by a blocked reader or
+ * writer, finishes closing in the background and a later [close] reports its outcome, so [close] never waits
+ * indefinitely for a live peer.
  *
  * @param bufferSize maximum number of bytes read from the input at once.
  * @param closeTimeout longest wait for each stream to close; defaults to one second.
@@ -51,7 +54,8 @@ public class StreamTransport(
     private val bufferSize: Int = DEFAULT_BUFFER_SIZE,
     private val closeTimeout: Duration = DEFAULT_CLOSE_TIMEOUT,
 ) : Transport {
-    private val connected = AtomicBoolean(true)
+    private val closed = AtomicBoolean(false)
+    private val inputEof = AtomicBoolean(false)
     private val sendMutex = Mutex()
     private val closeMutex = Mutex()
     private val outputCloser = BoundedCloser(output, "jsonrpc4k-close-output")
@@ -69,7 +73,7 @@ public class StreamTransport(
 
     override val incoming: Flow<ByteArray> =
         callbackFlow {
-            if (!connected.get()) {
+            if (closed.get() || inputEof.get()) {
                 close()
                 return@callbackFlow
             }
@@ -91,7 +95,7 @@ public class StreamTransport(
             while (isReading(active)) {
                 val bytesRead = readOnce(buffer) ?: continue
                 if (bytesRead < 0) {
-                    connected.set(false)
+                    inputEof.set(true)
                     break
                 }
                 // Closing or cancelling ends incoming quietly, including a read that returns only after teardown.
@@ -107,7 +111,7 @@ public class StreamTransport(
         }
     }
 
-    private fun isReading(active: AtomicBoolean): Boolean = active.get() && connected.get()
+    private fun isReading(active: AtomicBoolean): Boolean = active.get() && !closed.get() && !inputEof.get()
 
     private fun readOnce(buffer: ByteArray): Int? =
         try {
@@ -157,7 +161,7 @@ public class StreamTransport(
     internal suspend fun close(beforeInput: suspend () -> Throwable?) {
         withContext(NonCancellable + Dispatchers.IO) {
             closeMutex.withLock {
-                connected.set(false)
+                closed.set(true)
                 val outputFailure = outputCloser.close(closeTimeout)?.toCloseFailure()
                 val peerFailure = beforeInput()?.toCloseFailure()
                 val inputFailure = inputCloser.close(closeTimeout)?.toCloseFailure()
@@ -171,7 +175,7 @@ public class StreamTransport(
     }
 
     private fun ensureOpen() {
-        if (!connected.get()) throw TransportException("Transport is closed")
+        if (closed.get()) throw TransportException("Transport is closed")
     }
 
     private fun Throwable.toCloseFailure(): CloseFailure = CloseFailure(this, fatal = this !is Exception)
@@ -192,7 +196,7 @@ public class StreamTransport(
         }
 
     override val isConnected: Boolean
-        get() = connected.get()
+        get() = !closed.get() && !inputEof.get()
 }
 
 /**

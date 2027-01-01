@@ -58,9 +58,19 @@ internal object Net {
         port: Int,
         host: String,
         callback: () -> Unit,
-    ): dynamic = nodeRequire("net").createConnection(port, host, callback)
+    ): dynamic {
+        val options: dynamic = js("({})")
+        options.port = port
+        options.host = host
+        options.allowHalfOpen = true
+        return nodeRequire("net").createConnection(options, callback)
+    }
 
-    fun createServer(): dynamic = nodeRequire("net").createServer()
+    fun createServer(): dynamic {
+        val options: dynamic = js("({})")
+        options.allowHalfOpen = true
+        return nodeRequire("net").createServer(options)
+    }
 }
 
 /**
@@ -142,7 +152,7 @@ internal class NodeStreamErrors(
     private val kind: String,
     streams: List<dynamic>,
     shared: Boolean = false,
-    private val onFirstFailure: () -> Unit,
+    private val onFirstFailure: (() -> Unit)? = null,
 ) {
     /** The first error any stream raised, or null while all are healthy. */
     var failure: TransportException? = null
@@ -183,7 +193,7 @@ internal class NodeStreamErrors(
         val recorded = TransportException("$kind error: ${error?.message ?: error}")
         failure = recorded
         detach()
-        onFirstFailure()
+        onFirstFailure?.invoke()
         for (observer in observers.toList()) observer(recorded)
     }
 
@@ -201,6 +211,9 @@ internal class NodeStreamErrors(
 /**
  * Stdio transport for JS/Node.js.
  * Uses process.stdin for reading and process.stdout for writing.
+ *
+ * After stdin reaches EOF, [isConnected] becomes `false` while [send] continues writing to stdout
+ * until [close] is called or a stream error occurs.
  */
 public class StdioTransport internal constructor(
     private val stdin: dynamic,
@@ -208,16 +221,31 @@ public class StdioTransport internal constructor(
 ) : Transport {
     public constructor() : this(NodeProcess.stdin, NodeProcess.stdout)
 
-    private var connected = true
-    private val errors =
-        NodeStreamErrors("Stream", listOf(stdin, stdout), shared = true) {
-            connected = false
-        }
+    private var closed = false
+    private var inputEof = false
+    private val errors = NodeStreamErrors("Stream", listOf(stdin, stdout), shared = true)
+
+    private val isOutputOpen: Boolean
+        get() = stdout.destroyed != true && stdout.writableEnded != true
+
+    private val canWrite: Boolean
+        get() = !closed && errors.failure == null && isOutputOpen
 
     override val incoming: Flow<ByteArray> =
         callbackFlow {
+            val existingFailure = errors.failure
+            if (existingFailure != null) {
+                close(existingFailure)
+                awaitClose()
+                return@callbackFlow
+            }
+            if (closed || inputEof) {
+                close()
+                awaitClose()
+                return@callbackFlow
+            }
             val dataCallback: (dynamic) -> Unit = { data: dynamic ->
-                if (connected) {
+                if (isConnected) {
                     // No setEncoding: Node delivers raw Buffer chunks, never strings.
                     val bytes = bufferToByteArray(data.unsafeCast<Uint8Array>())
                     trySend(bytes)
@@ -225,24 +253,31 @@ public class StdioTransport internal constructor(
             }
 
             val endCallback: (dynamic) -> Unit = {
-                connected = false
+                inputEof = true
+                close()
+            }
+
+            val closeCallback: (dynamic) -> Unit = {
+                if (!closed) inputEof = true
                 close()
             }
 
             stdin.on("data", dataCallback)
             stdin.once("end", endCallback)
+            stdin.once("close", closeCallback)
             val stopObserving = errors.observe { failure -> close(failure) }
             stdin.resume()
 
             awaitClose {
                 stdin.removeListener("data", dataCallback)
                 stdin.removeListener("end", endCallback)
+                stdin.removeListener("close", closeCallback)
                 stopObserving()
             }
         }.buffer(Channel.UNLIMITED)
 
     override suspend fun send(data: ByteArray) {
-        if (!connected) {
+        if (!canWrite) {
             throw errors.closedException()
         }
         suspendCoroutine { continuation ->
@@ -261,34 +296,60 @@ public class StdioTransport internal constructor(
 
     override suspend fun close() {
         errors.markClosed()
-        if (connected) {
-            connected = false
+        if (!closed) {
+            closed = true
             stdin.destroy()
             stdout.end()
         }
     }
 
     override val isConnected: Boolean
-        get() = connected
+        get() = !closed && !inputEof && errors.failure == null
 }
 
 /**
  * Socket transport for JS/Node.js.
+ *
+ * Sockets are opened with `allowHalfOpen: true` so a remote half-close (`end`) sets [isConnected]
+ * to `false` and completes [incoming] while [send] continues writing to the open outbound half
+ * until [close] is called or the socket fails.
  */
 public class SocketTransport internal constructor(
     private val socket: dynamic,
 ) : Transport {
-    private var connected = true
+    private var closed = false
+    private var inputEof = false
+    private var socketClosed = false
     private val errors =
         NodeStreamErrors("Socket", listOf(socket)) {
-            connected = false
             socket.destroy()
         }
 
+    private val isSocketOpen: Boolean
+        get() = !closed && !socketClosed && !(socket.destroyed as Boolean)
+
+    private val canRead: Boolean
+        get() = isSocketOpen && !inputEof && socket.readableEnded != true
+
+    private val canWrite: Boolean
+        get() = isSocketOpen && errors.failure == null && socket.writableEnded != true
+
     override val incoming: Flow<ByteArray> =
         callbackFlow {
+            val existingFailure = errors.failure
+            if (existingFailure != null) {
+                close(existingFailure)
+                awaitClose()
+                return@callbackFlow
+            }
+            if (!canRead) {
+                if (socket.readableEnded == true) inputEof = true
+                close()
+                awaitClose()
+                return@callbackFlow
+            }
             val dataCallback: (dynamic) -> Unit = { data: dynamic ->
-                if (connected) {
+                if (isConnected) {
                     // No setEncoding: Node delivers raw Buffer chunks, never strings.
                     val bytes = bufferToByteArray(data.unsafeCast<Uint8Array>())
                     trySend(bytes)
@@ -296,25 +357,30 @@ public class SocketTransport internal constructor(
             }
 
             val endCallback: (dynamic) -> Unit = {
-                connected = false
+                inputEof = true
+                close()
+            }
+
+            val closeCallback: (dynamic) -> Unit = {
+                socketClosed = true
                 close()
             }
 
             socket.on("data", dataCallback)
             socket.once("end", endCallback)
-            socket.once("close", endCallback)
+            socket.once("close", closeCallback)
             val stopObserving = errors.observe { failure -> close(failure) }
 
             awaitClose {
                 socket.removeListener("data", dataCallback)
                 socket.removeListener("end", endCallback)
-                socket.removeListener("close", endCallback)
+                socket.removeListener("close", closeCallback)
                 stopObserving()
             }
         }.buffer(Channel.UNLIMITED)
 
     override suspend fun send(data: ByteArray) {
-        if (!connected) {
+        if (!canWrite) {
             throw errors.closedException()
         }
         suspendCoroutine { continuation ->
@@ -332,15 +398,15 @@ public class SocketTransport internal constructor(
     }
 
     override suspend fun close() {
-        if (connected) {
-            connected = false
+        if (!closed) {
+            closed = true
             errors.markClosed()
             socket.destroy()
         }
     }
 
     override val isConnected: Boolean
-        get() = connected && !(socket.destroyed as Boolean)
+        get() = isSocketOpen && !inputEof && errors.failure == null
 
     public companion object {
         /**
