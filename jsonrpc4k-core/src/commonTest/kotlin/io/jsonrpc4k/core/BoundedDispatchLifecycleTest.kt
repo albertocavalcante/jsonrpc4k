@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -232,6 +233,139 @@ class BoundedDispatchLifecycleTest {
                 assertEquals(ResponseError.REQUEST_CANCELLED, byId.getValue(JsonPrimitive("slow")).errorCode())
                 assertEquals(JsonPrimitive("b"), byId.getValue(JsonPrimitive(2)).jsonObject["result"])
             }
+        }
+
+    @Test
+    fun `zero drain timeout cancels running single requests and queues cancellation errors before returning`() =
+        runTest {
+            for (connect in boundedModesWith(BoundedDispatchPolicy(1, 4, drainTimeout = Duration.ZERO))) {
+                val connection = connect(backgroundScope)
+                val frames = Channel<ByteArray>(Channel.UNLIMITED)
+                backgroundScope.launch {
+                    connection.outgoing.collect {
+                        delay(10.milliseconds)
+                        frames.send(it)
+                    }
+                }
+                val entered = CompletableDeferred<Unit>()
+                val observed = CompletableDeferred<Unit>()
+                var queuedStarted = false
+                connection.onRequest("stuck", runUntilCancelled(entered, observed))
+                connection.onRequest("queued") { _: JsonElement? ->
+                    queuedStarted = true
+                    null
+                }
+                connection.receive(codec.encode(RequestMessage(RequestId.of(1), "stuck")))
+                connection.receive(codec.encode(RequestMessage(RequestId.of(2), "queued")))
+                withTimeout(1.seconds) { entered.await() }
+                connection.endInput()
+                connection.flushOutgoing()
+                val answered = List(2) { assertIs<ResponseMessage>(decode(assertIs<ByteArray>(frames.tryReceive().getOrNull()))) }
+                withTimeout(1.seconds) { observed.await() }
+                assertEquals(setOf(RequestId.of(1), RequestId.of(2)), answered.map { it.id }.toSet())
+                assertTrue(answered.all { it.error?.code == ResponseError.REQUEST_CANCELLED })
+                assertFalse(queuedStarted)
+                assertEquals(ConnectionState.Open, connection.state.value)
+                val again = currentTime
+                connection.endInput()
+                assertEquals(again, currentTime)
+                connection.close()
+            }
+        }
+
+    @Test
+    fun `zero drain timeout queues cancelled batch array before end input returns`() =
+        runTest {
+            for (connect in boundedModesWith(BoundedDispatchPolicy(2, 8, drainTimeout = Duration.ZERO))) {
+                val connection = connect(backgroundScope)
+                val frames = Channel<ByteArray>(Channel.UNLIMITED)
+                backgroundScope.launch {
+                    connection.outgoing.collect {
+                        delay(10.milliseconds)
+                        frames.send(it)
+                    }
+                }
+                val entered = CompletableDeferred<Unit>()
+                val observed = CompletableDeferred<Unit>()
+                connection.onRequest("slow", runUntilCancelled(entered, observed))
+                connection.onRequest("echo") { params: JsonElement? -> params }
+                connection.onNotification("note") { _: JsonElement? -> }
+                connection.receive(wireFrame(STUCK_BATCH))
+                withTimeout(1.seconds) { entered.await() }
+                connection.endInput()
+                connection.flushOutgoing()
+                val written = frames.tryReceive().getOrNull()
+                connection.close()
+                withTimeout(1.seconds) { observed.await() }
+                assertIs<ByteArray>(written, "the flush returned before the cancelled batch array was written")
+                val reply = assertIs<JsonArray>(wireJson(written))
+                val byId = reply.associateBy { it.jsonObject.getValue("id") }
+                assertEquals(4, reply.size)
+                assertEquals(JsonPrimitive("a"), byId.getValue(JsonPrimitive(1)).jsonObject["result"])
+                assertEquals(ResponseError.REQUEST_CANCELLED, byId.getValue(JsonPrimitive("slow")).errorCode())
+                assertEquals(JsonPrimitive("b"), byId.getValue(JsonPrimitive(2)).jsonObject["result"])
+                assertEquals(ResponseError.INVALID_REQUEST, byId.getValue(JsonNull).errorCode())
+            }
+        }
+
+    @Test
+    fun `zero drain timeout respects closed and cancelled connections without hanging`() =
+        runTest {
+            val alreadyClosed = Connection(BoundedDispatchPolicy(1, 4, drainTimeout = Duration.ZERO), scope = backgroundScope)
+            alreadyClosed.close()
+            val closedStart = currentTime
+            alreadyClosed.endInput()
+            assertEquals(closedStart, currentTime)
+
+            fun fullOutboundConnection(scope: CoroutineScope): Connection =
+                Connection(
+                    BoundedDispatchPolicy(2, 8, drainTimeout = Duration.ZERO),
+                    InboundResourceLimits(maxFrameBodyBytes = 65_536, maxJsonNesting = 32, maxApplicationBodyBytes = 65_536),
+                    OutboundResourceLimits(65_536, 65_536, 1, 4, 65_536, 4, 10_000, 32),
+                    scope,
+                )
+
+            // Closing while the handoff waits unblocks endInput immediately.
+            val closedMidHandoff = fullOutboundConnection(backgroundScope)
+            val enteredClose = CompletableDeferred<Unit>()
+            closedMidHandoff.onRequest("slow", runUntilCancelled(enteredClose))
+            closedMidHandoff.notify("fill", null)
+            closedMidHandoff.receive(wireFrame("""[{"jsonrpc":"2.0","method":"slow","id":1}]"""))
+            withTimeout(1.seconds) { enteredClose.await() }
+            val closeStart = currentTime
+            val endingOnClose = backgroundScope.async(start = CoroutineStart.UNDISPATCHED) { closedMidHandoff.endInput() }
+            runCurrent()
+            assertFalse(endingOnClose.isCompleted, "handoff should wait while the batch sender is blocked")
+            closedMidHandoff.close()
+            endingOnClose.await()
+            assertEquals(closeStart, currentTime)
+
+            // Cancelling the caller while the handoff waits unblocks immediately.
+            val cancelledMidHandoff = fullOutboundConnection(backgroundScope)
+            val enteredCancel = CompletableDeferred<Unit>()
+            cancelledMidHandoff.onRequest("slow", runUntilCancelled(enteredCancel))
+            cancelledMidHandoff.notify("fill", null)
+            cancelledMidHandoff.receive(wireFrame("""[{"jsonrpc":"2.0","method":"slow","id":1}]"""))
+            withTimeout(1.seconds) { enteredCancel.await() }
+            val cancelStart = currentTime
+            val endingOnCancel = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) { cancelledMidHandoff.endInput() }
+            runCurrent()
+            assertFalse(endingOnCancel.isCompleted)
+            endingOnCancel.cancelAndJoin()
+            assertEquals(cancelStart, currentTime)
+            cancelledMidHandoff.close()
+
+            // Without close or cancellation, the handoff wait is still bounded by the minimum timeout.
+            val boundedHandoff = fullOutboundConnection(backgroundScope)
+            val enteredBounded = CompletableDeferred<Unit>()
+            boundedHandoff.onRequest("slow", runUntilCancelled(enteredBounded))
+            boundedHandoff.notify("fill", null)
+            boundedHandoff.receive(wireFrame("""[{"jsonrpc":"2.0","method":"slow","id":1}]"""))
+            withTimeout(1.seconds) { enteredBounded.await() }
+            val boundedStart = currentTime
+            boundedHandoff.endInput()
+            assertEquals(1_000L, currentTime - boundedStart)
+            boundedHandoff.close()
         }
 
     @Test

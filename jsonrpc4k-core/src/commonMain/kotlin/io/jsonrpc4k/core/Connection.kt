@@ -604,12 +604,13 @@ public class Connection(
      * cancels the handlers that remain and offers a Request Cancelled error (-32800) for each request
      * that is still unanswered, where the outgoing queue accepts it. A cancelled batch entry gets its
      * error inside the batch's array, and replies that handlers had already produced are still sent.
-     * It then waits, bounded by the drain timeout again, until those errors, replies and batch arrays
-     * are in the outgoing queue, but not until they are dequeued; the timeout path can therefore take
-     * up to twice the drain timeout, and a zero timeout does not wait at all. It returns at once when
-     * the connection is closed or failed, for example because the outgoing collector stopped, since
-     * no response could be written, and when an earlier call has already finished. Later [receive]
-     * calls throw [IllegalStateException].
+     * It then waits, bounded by the larger of the drain timeout and one second, until those errors,
+     * replies, and batch arrays are in the outgoing queue, but not until they are dequeued; even a
+     * zero drain timeout still gives that bounded handoff window so cancellation errors and batch
+     * arrays are reliably queued before this call returns. It returns at once when the connection is
+     * closed or failed, for example because the outgoing collector stopped, since no response could
+     * be written, and when an earlier call has already finished. Later [receive] calls throw
+     * [IllegalStateException].
      *
      * Dequeued is not written: call [flushOutgoing] after this and before [close], so a peer that
      * closes its output right after its last request still gets the response. The flush covers every

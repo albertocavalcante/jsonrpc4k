@@ -25,6 +25,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 internal enum class OfferResult { ACCEPTED, TERMINAL_TRANSITION, REJECTED }
 
@@ -68,8 +69,8 @@ internal interface DispatchOutput {
  * [BoundedDispatchPolicy.drainTimeout]. After the timeout it cancels the scheduler, the control lane
  * and every request that is still unanswered; a reply that was already claimed, and every batch
  * sender, still finishes, so a cancelled batch entry still reaches its array. [endInput] then waits,
- * bounded by the drain timeout again, until those replies and arrays are in the outgoing queue, so a
- * flush that follows it covers them.
+ * bounded by the larger of the drain timeout and one second, until those replies and arrays are in
+ * the outgoing queue, so a flush that follows it covers them.
  */
 internal class BoundedDispatchPump(
     private val policy: BoundedDispatchPolicy,
@@ -177,9 +178,10 @@ internal class BoundedDispatchPump(
      * Stops admission and waits until the admitted work is done: queued messages have run, and every
      * admitted request has been answered and its response dequeued. Returns at once when the pump is
      * closed or an earlier call already settled. When [BoundedDispatchPolicy.drainTimeout] elapses
-     * first, abandons what remains and then waits, bounded by the drain timeout again, until the
-     * replies already claimed and the batch arrays are queued. Must not be called from a handler of
-     * this pump, which would wait for itself until the timeout.
+     * first, abandons what remains and then waits, bounded by the larger of the drain timeout and
+     * one second, until the cancellation errors, replies already claimed, and batch arrays are
+     * queued. Must not be called from a handler of this pump, which would wait for itself until
+     * the timeout.
      */
     suspend fun endInput() {
         admission.withLock {
@@ -199,7 +201,7 @@ internal class BoundedDispatchPump(
         }
         if (settled.awaitUnless(closed, policy.drainTimeout) == null) {
             abandon()
-            handedOff.awaitUnless(closed, policy.drainTimeout)
+            handedOff.awaitUnless(closed, policy.drainTimeout.coerceAtLeast(MIN_HANDOFF_TIMEOUT))
         }
     }
 
@@ -488,6 +490,7 @@ internal class BoundedDispatchPump(
     private companion object {
         const val INPUT_SLICE_SIZE = 16 * 1024
         const val SERVER_BUSY = -32000
+        val MIN_HANDOFF_TIMEOUT = 1.seconds
     }
 }
 
@@ -667,10 +670,14 @@ private suspend fun Deferred<Unit>.awaitUnless(
     closed: Deferred<Unit>,
     timeout: Duration,
 ): Unit? =
-    withTimeoutOrNull(timeout) {
-        select<Unit> {
-            onAwait { }
-            closed.onAwait { }
+    if (isCompleted || closed.isCompleted) {
+        Unit
+    } else {
+        withTimeoutOrNull(timeout) {
+            select<Unit> {
+                onAwait { }
+                closed.onAwait { }
+            }
         }
     }
 
