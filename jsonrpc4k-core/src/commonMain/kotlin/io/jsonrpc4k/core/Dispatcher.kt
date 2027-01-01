@@ -9,6 +9,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.serializer
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -71,8 +72,12 @@ public class Dispatcher(
     private val notificationErrorHandler: NotificationErrorHandler? = null,
 ) {
     private val mutex = Mutex()
-    private val requestHandlers = mutableMapOf<String, RequestHandler>()
-    private val notificationHandlers = mutableMapOf<String, NotificationHandler>()
+
+    @Volatile
+    private var requestHandlers: Map<String, RequestHandler> = emptyMap()
+
+    @Volatile
+    private var notificationHandlers: Map<String, NotificationHandler> = emptyMap()
 
     /** Creates the dispatch state of one peer, which routes its messages to this table. */
     public fun newPeer(): PeerDispatcher = PeerDispatcher(this)
@@ -85,7 +90,7 @@ public class Dispatcher(
         handler: RequestHandler,
     ) {
         mutex.withLock {
-            requestHandlers[method] = handler
+            requestHandlers = requestHandlers + (method to handler)
         }
     }
 
@@ -97,7 +102,7 @@ public class Dispatcher(
         handler: NotificationHandler,
     ) {
         mutex.withLock {
-            notificationHandlers[method] = handler
+            notificationHandlers = notificationHandlers + (method to handler)
         }
     }
 
@@ -192,9 +197,8 @@ public class Dispatcher(
         inbound: InboundRequests?,
     ): ResponseMessage {
         val handler =
-            mutex.withLock {
-                requestHandlers[request.method]
-            } ?: return ResponseMessage.error(request.id, ResponseError.methodNotFound(request.method))
+            requestHandlers[request.method]
+                ?: return ResponseMessage.error(request.id, ResponseError.methodNotFound(request.method))
 
         return try {
             val result =
@@ -219,10 +223,7 @@ public class Dispatcher(
 
     /** Runs the handler of [notification]; a failure goes to the notification error handler. */
     internal suspend fun handleNotification(notification: NotificationMessage) {
-        val handler =
-            mutex.withLock {
-                notificationHandlers[notification.method]
-            } ?: return
+        val handler = notificationHandlers[notification.method] ?: return
         try {
             handler.handle(notification.params)
         } catch (e: CancellationException) {

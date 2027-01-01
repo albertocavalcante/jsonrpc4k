@@ -12,11 +12,18 @@ internal class JsonNestingGuard(
     private var blockComment = false
     private var bare = false
 
-    fun check(bytes: ByteArray) {
-        var index = 0
-        while (index < bytes.size) {
+    fun check(
+        bytes: ByteArray,
+        startIndex: Int = 0,
+        endIndex: Int = bytes.size,
+    ) {
+        require(startIndex in 0..endIndex && endIndex <= bytes.size) {
+            "Invalid slice range [$startIndex, $endIndex) for byte array of size ${bytes.size}"
+        }
+        var index = startIndex
+        while (index < endIndex) {
             val current = bytes[index].toInt().toChar()
-            val next = if (index + 1 < bytes.size) bytes[index + 1].toInt().toChar() else '\u0000'
+            val next = if (index + 1 < endIndex) bytes[index + 1].toInt().toChar() else '\u0000'
             if (consume(current, next)) index++
             index++
         }

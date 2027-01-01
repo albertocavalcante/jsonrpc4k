@@ -12,6 +12,7 @@ internal fun String.escapeLoneJsonSurrogates(
     allowComments: Boolean = false,
 ): String {
     if (length > maxCharacters) throw JsonRpcProtocolException("Encoded JSON exceeds wire byte limit")
+    if (!containsSurrogate()) return this
     var characters = length
     var needsEscaping = false
     forEachLoneJsonSurrogate(allowComments) { _, _ ->
@@ -35,6 +36,13 @@ internal fun String.escapeLoneJsonSurrogates(
     }
     escaped.append(this, copiedUntil, length)
     return escaped.toString()
+}
+
+private fun String.containsSurrogate(): Boolean {
+    for (index in 0 until length) {
+        if (this[index].isSurrogate()) return true
+    }
+    return false
 }
 
 private fun String.forEachLoneJsonSurrogate(

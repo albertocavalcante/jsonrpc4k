@@ -65,9 +65,9 @@ public class BoundedMessageEncoder(
     private fun frame(json: String): ByteArray {
         val body = json.escapeLoneJsonSurrogates(maxWireBytes).encodeToByteArray()
         JsonNestingGuard(maxJsonNesting, false).check(body)
-        val header = "Content-Length: ${body.size}\r\n\r\n".encodeToByteArray()
-        if (body.size > maxWireBytes - header.size) throw JsonRpcProtocolException("Encoded frame exceeds $maxWireBytes bytes")
-        return header + body
+        val headerSize = wireHeaderSize(body.size)
+        if (body.size > maxWireBytes - headerSize) throw JsonRpcProtocolException("Encoded frame exceeds $maxWireBytes bytes")
+        return frameWireBytes(body)
     }
 
     private companion object {
