@@ -691,4 +691,220 @@ class OutboundBackpressureTest {
             short.close(IllegalStateException("closed"))
             assertEquals(0, short.outstandingBytes)
         }
+
+    @Test
+    fun `outbound frame and byte limits apply when inbound limits are null`() =
+        runTest {
+            val payload = NotificationMessage("byte-budget", JsonPrimitive("é".repeat(64)))
+            val frameSize = JsonRpcCodec.Default.encode(payload).size
+            val connection =
+                Connection(
+                    policy = BoundedDispatchPolicy(1, 2),
+                    inboundLimits = null,
+                    outboundLimits =
+                        OutboundResourceLimits(
+                            maxFrameWireBytes = frameSize,
+                            maxRetainedWireBytes = frameSize * 2 - 1,
+                            maxOutstandingFrames = 4,
+                            maxPendingProducers = 4,
+                            controlReserveBytes = frameSize,
+                            controlReserveFrames = 1,
+                            maxNodes = 1000,
+                            maxJsonNesting = 32,
+                        ),
+                    scope = backgroundScope,
+                )
+            assertTrue(runCatching { connection.notify("too-large", JsonPrimitive("a".repeat(frameSize))) }.isFailure)
+            assertEquals(ConnectionState.Open, connection.state.value)
+
+            val firstEntered = CompletableDeferred<Unit>()
+            val releaseFirst = CompletableDeferred<Unit>()
+            val frames = mutableListOf<ByteArray>()
+            val writer =
+                backgroundScope.launch {
+                    connection.outgoing.collect { frame ->
+                        frames.add(frame)
+                        if (frames.size == 1) {
+                            firstEntered.complete(Unit)
+                            releaseFirst.await()
+                        }
+                    }
+                }
+            connection.notify("byte-budget", JsonPrimitive("é".repeat(64)))
+            withTimeout(1000) { firstEntered.await() }
+            val second =
+                backgroundScope.async(start = CoroutineStart.UNDISPATCHED) {
+                    connection.notify("byte-budget", JsonPrimitive("é".repeat(64)))
+                }
+            runCurrent()
+            assertFalse(second.isCompleted)
+            releaseFirst.complete(Unit)
+            withTimeout(1000) { second.await() }
+            connection.flushOutgoing()
+            assertEquals(2, frames.size)
+            connection.close()
+            writer.cancel()
+        }
+
+    @Test
+    fun `outbound outstanding frame limit applies when inbound limits are null`() =
+        runTest {
+            val connection =
+                Connection(
+                    BoundedDispatchPolicy(1, 2),
+                    null,
+                    OutboundResourceLimits(
+                        maxFrameWireBytes = 65536,
+                        maxRetainedWireBytes = 65536,
+                        maxOutstandingFrames = 1,
+                        maxPendingProducers = 4,
+                        controlReserveBytes = 65536,
+                        controlReserveFrames = 1,
+                        maxNodes = 1000,
+                        maxJsonNesting = 32,
+                    ),
+                    scope = backgroundScope,
+                )
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val frames = mutableListOf<String>()
+            val writer =
+                backgroundScope.launch {
+                    connection.outgoing.collect { frame ->
+                        frames.add(frame.decodeToString())
+                        if (frames.size == 1) {
+                            entered.complete(Unit)
+                            release.await()
+                        }
+                    }
+                }
+            connection.notify("first", null)
+            withTimeout(1000) { entered.await() }
+            val second =
+                backgroundScope.async(start = CoroutineStart.UNDISPATCHED) {
+                    connection.notify("second", null)
+                }
+            runCurrent()
+            assertFalse(second.isCompleted)
+            release.complete(Unit)
+            withTimeout(1000) { second.await() }
+            connection.flushOutgoing()
+            assertEquals(2, frames.size)
+            assertTrue(frames[0].contains("first"))
+            assertTrue(frames[1].contains("second"))
+            connection.close()
+            writer.cancel()
+        }
+
+    @Test
+    fun `outbound control reserve is enforced when inbound limits are null`() =
+        runTest {
+            val connection =
+                Connection(
+                    BoundedDispatchPolicy(1, 2),
+                    null,
+                    OutboundResourceLimits(65536, 65536, 1, 8, 65536, 1, 10000, 32),
+                    scope = backgroundScope,
+                )
+            val writerEntered = CompletableDeferred<Unit>()
+            val releaseWriter = CompletableDeferred<Unit>()
+            val handlerEntered = CompletableDeferred<Unit>()
+            val handlerRelease = CompletableDeferred<Unit>()
+            val writer =
+                backgroundScope.async {
+                    runCatching {
+                        connection.outgoing.collect {
+                            writerEntered.complete(Unit)
+                            releaseWriter.await()
+                        }
+                    }
+                }
+            connection.onRequest("hold") { _: JsonElement? ->
+                handlerEntered.complete(Unit)
+                handlerRelease.await()
+                null
+            }
+            connection.notify("first", null)
+            withTimeout(1000) { writerEntered.await() }
+            val blocked =
+                backgroundScope.async(start = CoroutineStart.UNDISPATCHED) {
+                    runCatching { connection.notify("blocked", null) }
+                }
+            val codec = JsonRpcCodec.Default
+            connection.receive(codec.encode(RequestMessage(RequestId.of(1), "hold")))
+            withTimeout(1000) { handlerEntered.await() }
+            connection.receive(codec.encode(RequestMessage(RequestId.of(2), "hold")))
+            runCurrent()
+            connection.receive(codec.encode(RequestMessage(RequestId.of(3), "hold")))
+            connection.receive(codec.encode(RequestMessage(RequestId.of(4), "hold")))
+            runCatching { connection.receive(codec.encode(RequestMessage(RequestId.of(5), "hold"))) }
+            val failed = connection.state.value
+            assertTrue(failed is ConnectionState.Failed)
+            assertTrue(
+                failed.cause.message
+                    .orEmpty()
+                    .contains("control capacity"),
+            )
+            withTimeout(1000) { assertTrue(blocked.await().isFailure) }
+            releaseWriter.complete(Unit)
+            handlerRelease.complete(Unit)
+            withTimeout(1000) { writer.await() }
+            connection.close()
+        }
+
+    @Test
+    fun `inbound frames remain unbounded when only outbound limits are configured`() =
+        runTest {
+            val connection =
+                Connection(
+                    policy = BoundedDispatchPolicy(1, 2),
+                    inboundLimits = null,
+                    outboundLimits =
+                        OutboundResourceLimits(
+                            maxFrameWireBytes = 256,
+                            maxRetainedWireBytes = 256,
+                            maxOutstandingFrames = 2,
+                            maxPendingProducers = 2,
+                            controlReserveBytes = 256,
+                            controlReserveFrames = 1,
+                            maxNodes = 64,
+                            maxJsonNesting = 4,
+                        ),
+                    scope = backgroundScope,
+                )
+            val receivedFrames = mutableListOf<ByteArray>()
+            val writer =
+                backgroundScope.launch {
+                    connection.outgoing.collect { receivedFrames.add(it) }
+                }
+            val receivedNotification = CompletableDeferred<JsonElement?>()
+            connection.onNotification("large") { params: JsonElement? ->
+                receivedNotification.complete(params)
+            }
+            connection.onRequest("nested") { _: JsonElement? ->
+                JsonPrimitive("ok")
+            }
+
+            val largePayload = JsonPrimitive("x".repeat(4096))
+            val largeFrame = JsonRpcCodec.Default.encode(NotificationMessage("large", largePayload))
+            assertTrue(largeFrame.size > 256)
+            connection.receive(largeFrame)
+            assertEquals(largePayload, withTimeout(1000) { receivedNotification.await() })
+            assertEquals(0, connection.retainedApplicationBytes)
+
+            val deepParams =
+                (1..10).fold<Int, JsonElement>(JsonPrimitive("leaf")) { acc, _ ->
+                    JsonObject(mapOf("nested" to acc))
+                }
+            val nestedRequest = JsonRpcCodec.Default.encode(RequestMessage(RequestId.of(1), "nested", deepParams))
+            connection.receive(nestedRequest)
+            connection.endInput()
+            connection.flushOutgoing()
+            assertEquals(ConnectionState.Open, connection.state.value)
+            assertEquals(1, receivedFrames.size)
+            assertTrue(receivedFrames.single().decodeToString().contains("\"ok\""))
+
+            connection.close()
+            writer.cancel()
+        }
 }
