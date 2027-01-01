@@ -64,18 +64,84 @@ internal object Net {
 }
 
 /**
+ * Process-wide `"error"` event dispatcher keyed by Node.js stream identity.
+ *
+ * Shared process-wide streams such as `process.stdin` and `process.stdout` outlive any single
+ * [StdioTransport] instance. Attaching a fresh `"error"` listener per transport would accumulate
+ * listeners across instances, leak closures, and trigger Node's `MaxListenersExceededWarning`.
+ *
+ * This registry attaches at most one permanent `"error"` listener per stream object and fans
+ * events out to currently subscribed handlers. When all handlers unsubscribe, the underlying
+ * listener remains attached so late errors are still swallowed instead of crashing Node.
+ */
+internal object SharedNodeStreamErrors {
+    private val dispatchers: dynamic = js("new WeakMap()")
+
+    /**
+     * Subscribes [handler] to `"error"` events on [stream] and returns a function that removes
+     * only this subscription from the shared dispatcher.
+     */
+    fun subscribe(
+        stream: dynamic,
+        handler: (dynamic) -> Unit,
+    ): () -> Unit {
+        val dispatcher = dispatcherFor(stream)
+        val entry = HandlerEntry(handler)
+        dispatcher.entries.add(entry)
+        return { dispatcher.entries.remove(entry) }
+    }
+
+    /** Number of active subscribers currently registered for [stream]. */
+    fun subscriberCount(stream: dynamic): Int {
+        val existing: dynamic = dispatchers.get(stream)
+        if (existing == undefined || existing == null) return 0
+        return existing.unsafeCast<StreamErrorDispatcher>().entries.size
+    }
+
+    private fun dispatcherFor(stream: dynamic): StreamErrorDispatcher {
+        val existing: dynamic = dispatchers.get(stream)
+        if (existing != undefined && existing != null) {
+            return existing.unsafeCast<StreamErrorDispatcher>()
+        }
+        val created = StreamErrorDispatcher()
+        dispatchers.set(stream, created)
+        stream.on("error") { error: dynamic -> created.dispatch(error) }
+        return created
+    }
+
+    private class HandlerEntry(
+        val handler: (dynamic) -> Unit,
+    )
+
+    private class StreamErrorDispatcher {
+        val entries = mutableListOf<HandlerEntry>()
+
+        fun dispatch(error: dynamic) {
+            for (entry in entries.toList()) {
+                entry.handler(error)
+            }
+        }
+    }
+}
+
+/**
  * Keeps an "error" listener on every Node.js stream in [streams] for as long as the streams live.
  *
  * A Node.js EventEmitter that emits "error" with no listener throws, which ends the whole process. A
  * listener tied to one `incoming` collection leaves gaps: before collection starts, after it ends,
  * and after a once-listener fired. On Windows, closing a socket that holds unread data sends a reset,
- * so the peer gets ECONNRESET at a moment nobody listens. This sink attaches at construction and is
- * never removed. It records the first failure, runs [onFirstFailure] and the active observers, and
- * swallows every later error.
+ * so the peer gets ECONNRESET at a moment nobody listens. This sink attaches at construction and
+ * keeps the stream protected against unhandled errors. It records the first failure, runs
+ * [onFirstFailure] and the active observers, and swallows every later error.
+ *
+ * When [shared] is true, streams are observed via [SharedNodeStreamErrors] so long-lived shared
+ * streams (such as `process.stdin` and `process.stdout`) hold a single permanent listener while
+ * individual transports unsubscribe on failure or [markClosed].
  */
 internal class NodeStreamErrors(
     private val kind: String,
     streams: List<dynamic>,
+    shared: Boolean = false,
     private val onFirstFailure: () -> Unit,
 ) {
     /** The first error any stream raised, or null while all are healthy. */
@@ -83,23 +149,40 @@ internal class NodeStreamErrors(
         private set
 
     private val observers = mutableListOf<(TransportException) -> Unit>()
+    private val unsubscribers = mutableListOf<() -> Unit>()
     private var closedDeliberately = false
 
     init {
         for (stream in streams) {
-            stream.on("error") { error: dynamic -> record(error) }
+            if (shared) {
+                unsubscribers.add(SharedNodeStreamErrors.subscribe(stream) { error: dynamic -> record(error) })
+            } else {
+                stream.on("error") { error: dynamic -> record(error) }
+            }
         }
     }
 
-    /** Call when the owner closes the streams itself: later errors are swallowed without becoming the send failure. */
+    /**
+     * Call when the owner closes the streams itself: later errors are swallowed without becoming
+     * the send failure, and any shared stream subscriptions are released.
+     */
     fun markClosed() {
         closedDeliberately = true
+        detach()
+    }
+
+    private fun detach() {
+        for (unsubscribe in unsubscribers) {
+            unsubscribe()
+        }
+        unsubscribers.clear()
     }
 
     private fun record(error: dynamic) {
         if (failure != null || closedDeliberately) return
         val recorded = TransportException("$kind error: ${error?.message ?: error}")
         failure = recorded
+        detach()
         onFirstFailure()
         for (observer in observers.toList()) observer(recorded)
     }
@@ -119,11 +202,17 @@ internal class NodeStreamErrors(
  * Stdio transport for JS/Node.js.
  * Uses process.stdin for reading and process.stdout for writing.
  */
-public class StdioTransport : Transport {
+public class StdioTransport internal constructor(
+    private val stdin: dynamic,
+    private val stdout: dynamic,
+) : Transport {
+    public constructor() : this(NodeProcess.stdin, NodeProcess.stdout)
+
     private var connected = true
-    private val stdin: dynamic = NodeProcess.stdin
-    private val stdout: dynamic = NodeProcess.stdout
-    private val errors = NodeStreamErrors("Stream", listOf(stdin, stdout)) { connected = false }
+    private val errors =
+        NodeStreamErrors("Stream", listOf(stdin, stdout), shared = true) {
+            connected = false
+        }
 
     override val incoming: Flow<ByteArray> =
         callbackFlow {
@@ -171,9 +260,9 @@ public class StdioTransport : Transport {
     }
 
     override suspend fun close() {
+        errors.markClosed()
         if (connected) {
             connected = false
-            errors.markClosed()
             stdin.destroy()
             stdout.end()
         }
